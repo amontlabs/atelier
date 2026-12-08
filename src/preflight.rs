@@ -1,9 +1,8 @@
 //! Preflight: every command first checks, in this order, that it runs in
 //! an atelier project, takes `state.lock` shared, compares its own version with the pin, loads
 //! the settings, and verifies the rules. Commands that use the versioned layer also require being
-//! the version pinned on the integration branch, running in the main checkout while it is on that
-//! branch (as the settings committed there name it), and open that layer (converting an older
-//! format).
+//! the version pinned on the integration branch (as the main checkout's committed `HEAD` names
+//! it, never a linked worktree's own settings) and open that layer (converting an older format).
 //! Tool prerequisites (`check`, `merge`, `test`) belong to `prereq`.
 
 use std::path::Path;
@@ -76,7 +75,7 @@ pub fn run(cwd: &Path, command: &str, needs: Needs) -> Result<Context> {
         require_free_disk(&checkout.root, settings.min_free_gb)?;
     }
     if needs.versioned {
-        require_main_version(&checkout, command)?;
+        require_main_version(&checkout, &settings, command)?;
     }
     if needs.rules {
         rules::verify(&checkout, &settings)?;
@@ -123,24 +122,20 @@ pub fn require_free_disk(root: &Path, min_free_gb: u64) -> Result<()> {
     )))
 }
 
-/// The integration branch and the version pinned on it, read from the main checkout: the
-/// branch its `HEAD` names, the `integration_branch` committed there, and the pin committed on
-/// that branch. Refuses (4) when any of them is missing.
+/// The integration branch and the version pinned on it, read from the main checkout's committed
+/// `HEAD` settings (never a linked worktree's), and the pin committed on that integration branch.
+/// Refuses (4) when any of them is missing.
 pub fn integration_pin(checkout: &Checkout, command: &str) -> Result<(MainBranch, String, String)> {
     let main = MainBranch::read(checkout)?;
-    let Some(head) = &main.head else {
-        return Err(Failure::refused(format!(
-            "{command} needs the main checkout on the integration branch; its HEAD is detached"
-        )));
-    };
+    let source = main.head.as_deref().unwrap_or("the main checkout's HEAD");
     let Some(integration) = main.integration.clone() else {
         return Err(Failure::refused(format!(
-            "{command} needs {SETTINGS_PATH} on {head}, which has none yet"
+            "{command} needs {SETTINGS_PATH} on {source}, which has none yet"
         )));
     };
     names::validate_branch(&checkout.root, &integration).map_err(|_| {
         Failure::refused(format!(
-            "{head}:{SETTINGS_PATH}: integration_branch {integration:?} is not a valid branch name"
+            "{source}:{SETTINGS_PATH}: integration_branch {integration:?} is not a valid branch name"
         ))
     })?;
     match state::pin_on_integration_branch(checkout, &integration)? {
@@ -151,30 +146,20 @@ pub fn integration_pin(checkout: &Checkout, command: &str) -> Result<(MainBranch
     }
 }
 
-/// Only the version pinned on the integration branch may use the versioned layer, and only in
-/// the main checkout while it is on that branch, the branch its own committed settings name.
-/// The worktree's own settings play no part.
-pub fn require_main_version(checkout: &Checkout, command: &str) -> Result<()> {
-    let (main, branch, pin) = integration_pin(checkout, command)?;
+/// Only the version pinned on the integration branch may use the versioned layer.
+/// The authoritative integration branch comes from the main checkout's committed `HEAD` settings
+/// (never from a linked worktree), and this worktree's `integration_branch` must agree with it.
+pub fn require_main_version(checkout: &Checkout, settings: &Settings, command: &str) -> Result<()> {
+    let (_main, branch, pin) = integration_pin(checkout, command)?;
     if pin != VERSION {
         return Err(Failure::refused(format!(
             "{command} runs only with the atelier version pinned on {branch} ({pin}); this is {VERSION}"
         )));
     }
-    if !checkout.is_main_worktree() {
+    if settings.integration_branch != branch {
         return Err(Failure::refused(format!(
-            "{command} runs only in the main checkout{}, not in a linked worktree",
-            checkout
-                .common_dir
-                .parent()
-                .map(|p| format!(" ({})", p.display()))
-                .unwrap_or_default()
-        )));
-    }
-    if main.head.as_deref() != Some(branch.as_str()) {
-        return Err(Failure::refused(format!(
-            "{command} runs only in the main checkout on {branch}; it is on {}",
-            main.head.as_deref().unwrap_or("a detached HEAD")
+            "{command}: this worktree names integration_branch {}, but the main checkout uses {branch}",
+            settings.integration_branch
         )));
     }
     Ok(())
@@ -240,10 +225,19 @@ pub fn report(cwd: &Path) -> Report {
             Err(e) => push(&mut r, false, "rules", e.message),
         }
         match integration_pin(&checkout, "the versioned state") {
-            Ok((_, branch, pin)) if pin == VERSION => {
+            Ok((_, branch, pin)) if pin == VERSION && settings.integration_branch == branch => {
                 r.pinned_here = true;
                 push(&mut r, true, "integration", format!("{branch} pins {pin}"));
             }
+            Ok((_, branch, pin)) if pin == VERSION => push(
+                &mut r,
+                false,
+                "integration",
+                format!(
+                    "this worktree names integration_branch {}, but the main checkout uses {branch}",
+                    settings.integration_branch
+                ),
+            ),
             Ok((_, branch, pin)) => push(
                 &mut r,
                 false,

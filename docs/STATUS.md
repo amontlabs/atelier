@@ -11,6 +11,7 @@ Each section shows at most 10 entries, newest first, then `... N more not shown`
 | Section | Content |
 |---|---|
 | `preflight` | project, state, version, settings, rules, the pin on `main`, the state format |
+| `blockers` | immediate merge/promote blockers: active `gate.lock` holder (`--wait` hint), pending/interrupted promotion, dirty main checkout (only when on `main`), unreadable records, flaky tests |
 | `main` | `main`'s tip; the main checkout's branch and tracked changes; the promotion record |
 | `approvals not yet merged` | one line per approval, noting a branch that moved or is gone |
 | `merges since the last clean` | `merges.tsv` lines whose branch is still `merged` |

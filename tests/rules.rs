@@ -354,7 +354,7 @@ fn task_renders_each_template() {
     assert!(text.contains("built on disk/api, which may still change"));
     assert!(text.contains(wt2.to_str().unwrap()));
 
-    // review: the diff command from the record's base.
+    // review: the diff command from the record's base, changed files, and scope/verdict lines.
     let base = git(&repo.root, &["rev-parse", "main"]);
     let out = repo.atelier(&["task", "review", "disk/api", "intent=i", "risks=r"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
@@ -364,13 +364,27 @@ fn task_renders_each_template() {
         "{text}"
     );
     assert!(text.contains("Intent: i"));
+    assert!(text.contains("Changed files:"), "{text}");
+    assert!(text.contains("Verdict: approve"), "{text}");
 
-    // review --fixes
+    // review --fixes works with findings=, with note=, or with no extra arguments at all.
     let out = repo.atelier(&["task", "review", "disk/api", "--fixes", "findings=1. bad"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let (_, text) = task_file(&out);
     assert!(text.starts_with("# Review of fixes: disk/api"));
     assert!(text.trim_end().ends_with("1. bad"));
+
+    let out = repo.atelier(&["task", "review", "disk/api", "--fixes"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let (_, text) = task_file(&out);
+    assert!(text.starts_with("# Review of fixes: disk/api"), "{text}");
+    assert!(text.contains("Commits on this branch:"), "{text}");
+    assert!(!text.contains("Focus:"), "{text}");
+
+    let out = repo.atelier(&["task", "review", "disk/api", "--fixes", "note=check cap"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let (_, text) = task_file(&out);
+    assert!(text.contains("Focus: check cap"), "{text}");
 
     // Tasks without a branch.
     let out = repo.atelier(&[

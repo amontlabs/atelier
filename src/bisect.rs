@@ -156,7 +156,8 @@ impl Search<'_> {
     /// Runs the search; returns the lock and the length of the longest green prefix (0: even
     /// the first branch alone fails, nothing lands).
     pub fn run(&self, lock: HeldLock, platforms: &mut dyn Platforms) -> Result<(HeldLock, usize)> {
-        let root = &self.ctx.checkout.root;
+        let root = gate::main_root(&self.ctx.checkout);
+        let root = root.as_path();
         let n = self.items.len();
         let names: Vec<&str> = self.items.iter().map(|i| i.name.as_str()).collect();
         if self.failures.is_empty() {

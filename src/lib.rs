@@ -6,6 +6,7 @@
 //! (`gate`, `bisect`), `promote` and the versioned records (`ledger`); `tmp` and `clean`;
 //! machines, `test` and remote runs; `status` and the conflict forecast.
 
+pub mod adopt;
 pub mod agents;
 pub mod approve;
 pub mod bisect;

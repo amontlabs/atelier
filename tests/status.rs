@@ -247,6 +247,7 @@ fn a_fresh_project_reports_every_section_and_exits_0() {
     let text = p.status();
     for name in [
         "preflight",
+        "blockers",
         "main",
         "approvals not yet merged",
         "merges since the last clean",
@@ -269,6 +270,7 @@ fn a_fresh_project_reports_every_section_and_exits_0() {
     assert!(text.contains("ok     rules: current"), "{text}");
     assert!(text.contains("GB free (min_free_gb 20)"), "{text}");
     assert!(text.contains("ok     integration: main pins"), "{text}");
+    assert_eq!(section(&text, "blockers"), ["none"]);
     let main = section(&text, "main");
     assert!(main[0].starts_with("main at "), "{main:?}");
     assert!(main.contains(&"promotion: none"), "{main:?}");
@@ -404,6 +406,12 @@ fn a_pending_promotion_is_reported_and_nothing_is_touched() {
     let rec = pending(&p);
     let before = git_dir_snapshot(p.main());
     let text = p.status();
+    assert!(
+        section(&text, "blockers")
+            .iter()
+            .any(|l| l.starts_with("pending promotion of ") && l.contains("atelier promote")),
+        "{text}"
+    );
     let main = section(&text, "main");
     let line = main.iter().find(|l| l.starts_with("promotion:")).unwrap();
     assert!(line.starts_with("promotion: pending, main "), "{line}");
@@ -429,6 +437,12 @@ fn an_interrupted_promotion_is_reported_as_interrupted() {
     git(p.main(), &["read-tree", "-u", "-m", &rec.m]);
     let index_before = fs::read(p.main().join(".git/index")).unwrap();
     let text = p.status();
+    assert!(
+        section(&text, "blockers")
+            .iter()
+            .any(|l| l.starts_with("INTERRUPTED promotion of ")),
+        "{text}"
+    );
     let main = section(&text, "main");
     let line = main.iter().find(|l| l.starts_with("promotion:")).unwrap();
     assert!(line.starts_with("promotion: INTERRUPTED, main "), "{line}");
@@ -447,6 +461,12 @@ fn a_promotion_that_happened_but_is_not_recorded_says_so() {
     let rec = pending(&p);
     git(p.main(), &["merge", "-q", "--ff-only", &rec.m]);
     let text = p.status();
+    assert!(
+        section(&text, "blockers")
+            .iter()
+            .any(|l| l.starts_with("unrecorded promotion of ")),
+        "{text}"
+    );
     let main = section(&text, "main");
     let line = main.iter().find(|l| l.starts_with("promotion:")).unwrap();
     assert!(line.contains("but not recorded"), "{line}");
@@ -1479,5 +1499,39 @@ fn f10_a_broken_promotion_record_does_not_take_the_rest_of_main_with_it() {
     assert!(
         main.iter().any(|l| l.starts_with("promotion: unreadable:")),
         "{main:?}"
+    );
+}
+
+#[test]
+fn blockers_section_reports_gate_lock_pending_promotion_and_dirty_main_only_when_on_main() {
+    let p = Proj::new();
+    // Dirty tracked file on main shows up as a blocker.
+    fs::write(p.main().join(".gitignore"), "dirty\n").unwrap();
+    let text = p.status();
+    let blockers = section(&text, "blockers");
+    assert!(
+        blockers
+            .iter()
+            .any(|l| l.contains("main checkout on main has 1 tracked change")),
+        "{blockers:?}"
+    );
+
+    // Switching the main checkout to another branch clears the dirty-main blocker (promotion
+    // fast-forwards main without touching the main checkout).
+    git(p.main(), &["switch", "-q", "-c", "wip"]);
+    let text = p.status();
+    let blockers = section(&text, "blockers");
+    assert_eq!(blockers, ["none"], "{blockers:?}");
+
+    // Holding the gate lock appears in blockers with the --wait hint.
+    let state = p.state();
+    let _gate = HeldLock::acquire(&state, LockKey::Gate).unwrap();
+    let text = p.status();
+    let blockers = section(&text, "blockers");
+    assert!(
+        blockers
+            .iter()
+            .any(|l| l.contains("gate lock held") && l.contains("atelier merge --wait")),
+        "{blockers:?}"
     );
 }

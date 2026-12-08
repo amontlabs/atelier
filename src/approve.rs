@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::exit::{Exit, Failure, Result};
 use crate::fsutil;
-use crate::gate::gate_worktree;
+use crate::gate::{gate_worktree, main_root};
 use crate::git;
 use crate::ledger::Approval;
 use crate::locks::{HeldLock, LockKey};
@@ -108,7 +108,7 @@ pub fn run(ctx: &Context, branch: &str, commit: &str) -> Result<Exit> {
             )));
         }
     };
-    let main = git::canonical(root);
+    let main = main_root(&ctx.checkout);
     let path = git::canonical(&wt.path);
     if wt.main || path == main {
         return Err(Failure::refused(format!(

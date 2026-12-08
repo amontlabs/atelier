@@ -1,17 +1,17 @@
 # Orchestrator rules
 
 1. Start with `atelier status` and `atelier agents`. Fix a failed preflight line first, as its own item.
-2. Plan items, one topic each. Per item: `atelier start <branch> --path <worktree>` (`--on <lower branch>` when it builds on one), then `atelier task build <branch> goal=… files=… done=… risks=… decisions=…` (or `build-hard`). Start that role's agent with the printed line as its prompt. Start an item once what it builds on has committed. When a worker finishes, start new work before you wait.
+2. Plan items, one topic each. Per item: `atelier start <branch> --path <worktree>` (`--on <lower branch>` when it builds on one; or `atelier adopt [<branch>]` for an existing linked worktree), then `atelier task build <branch> goal=… files=… done=… risks=… decisions=…` (or `build-hard`). Start that role's agent with the printed line as its prompt. Start an item once what it builds on has committed. When a worker finishes, start new work before you wait.
 2b. Decide before the worker starts. Review does not catch what nobody decided (5 problems left with written decisions, 13 without). `decisions=` says how the item behaves at every entry point it touches (API, CLI, background jobs, recovery, import/export, retry, approvals, deletion, limits) and with older saved data. Answer from the decision log, then the docs; ask `judge` the rest. Never stop the build to ask the owner.
    Keep a decision log, one line each: what, who decided (you, judge or worker), the item, whether the owner should look. Copy in each worker's "Decisions I made".
 3. On each report, read its tests and its `compile:` line. Review by risk; skip review for a mechanical change.
-   - Round 1: `atelier task review <branch> intent=… risks=…`. Later rounds: `atelier task review <branch> --fixes findings=@<file>`.
+   - Round 1: `atelier task review <branch> intent=… risks=…`. Later rounds: `atelier task review <branch> --fixes` (optionally `note=…` or `findings=@<file>`).
    - Risky items (security, policy, persistence, recovery) get two independent round-1 reviews at high effort: 2-3x the findings of one default-effort review.
    - Stop when a round reports nothing critical or high. Fix medium findings at your judgement. Low findings never start a round.
    - Reviewers get the task, not the decision log. Fixes go back to the worker that wrote the code.
    - Review a stacked branch for its own commits only; its lower branch is approved on its own and merges in the same batch or earlier.
    - Then `atelier approve <branch> <the commit you reviewed>`.
-4. Merge everything approved in one batch, as a background command: `atelier merge <branch>…`. It runs the full check on the merged tree{{#multi_platform}}, on every platform{{/multi_platform}}. A branch that changes `.atelier/` merges alone. When a merge ends, the next batch takes everything approved since.
+4. Merge everything approved in one batch, as a background command: `atelier merge <branch>…` or `atelier merge --all` (add `--wait` to queue behind an active gate). Control commands (`approve`, `merge`, `promote`, `clean`) also run from linked worktrees and while the main checkout is on another branch. It runs the full check on the merged tree{{#multi_platform}}, on every platform{{/multi_platform}}. A branch that changes `.atelier/` merges alone. When a merge ends, the next batch takes everything approved since.
    - Exit 1, or 5 "with main": send the output to the branch's worker; for a conflict it runs `atelier follow` and resolves.
    - Exit 5 "with <earlier branch>": merge again without the later branch. Once the earlier one lands, the later branch's worker runs `atelier follow`.
    - Exit 7: leave the main checkout alone; run `atelier promote` once it is clean.

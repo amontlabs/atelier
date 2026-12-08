@@ -389,7 +389,7 @@ fn a_symbolic_integration_branch_is_refused() {
 }
 
 #[test]
-fn versioned_commands_run_only_in_the_main_checkout_on_its_integration_branch() {
+fn versioned_commands_use_mains_pin_and_allow_linked_worktrees_and_other_branches() {
     let repo = Repo::new();
     repo.install_self(VERSION);
     let settings = |branch: &str| {
@@ -423,38 +423,47 @@ fn versioned_commands_run_only_in_the_main_checkout_on_its_integration_branch() 
     );
     assert!(!repo.root.join(".git/atelier/versioned").exists());
 
-    // With main pinning this version, a linked worktree is still refused.
+    // With main pinning this version, a linked worktree claiming a different integration_branch
+    // is still refused and never creates versioned/.
     repo.write(".atelier/atelier.toml", &settings("main"));
     repo.write_rules();
     repo.commit_all("pin this version on main");
     let out = repo.atelier_in(&wt, &["approve", "a", "abc"]);
     assert_eq!(code(&out), 4, "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("runs only in the main checkout"),
+        stderr(&out)
+            .contains("this worktree names integration_branch up, but the main checkout uses main"),
         "{}",
         stderr(&out)
     );
     assert!(!repo.root.join(".git/atelier/versioned").exists());
 
-    // The main checkout on another branch that names main is refused too.
+    // A linked worktree whose settings agree on main passes preflight (reaching `a` not started).
+    let wt2 = repo.tmp.path().join("feat-wt");
+    git(
+        &repo.root,
+        &["worktree", "add", "-q", "-b", "feat", wt2.to_str().unwrap()],
+    );
+    let out = repo.atelier_in(&wt2, &["approve", "a", "abc"]);
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("a was not started by atelier"),
+        "{}",
+        stderr(&out)
+    );
+
+    // The main checkout on another branch that names main also passes preflight.
     git(&repo.root, &["switch", "-q", "-c", "feature"]);
     let out = repo.atelier(&["approve", "a", "abc"]);
     assert_eq!(code(&out), 4, "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("runs only in the main checkout on main; it is on feature"),
+        stderr(&out).contains("a was not started by atelier"),
         "{}",
         stderr(&out)
     );
-    // A detached HEAD as well.
-    git(&repo.root, &["switch", "-q", "--detach"]);
-    let out = repo.atelier(&["approve", "a", "abc"]);
-    assert_eq!(code(&out), 4, "{}", stderr(&out));
-    assert!(stderr(&out).contains("detached"), "{}", stderr(&out));
-    assert!(!repo.root.join(".git/atelier/versioned").exists());
 
-    // On main, in the main checkout: the preflight passes (then `a` is no branch atelier
-    // started).
-    git(&repo.root, &["switch", "-q", "main"]);
+    // A detached HEAD at a commit with .atelier/atelier.toml passes preflight too.
+    git(&repo.root, &["switch", "-q", "--detach"]);
     let out = repo.atelier(&["approve", "a", "abc"]);
     assert_eq!(code(&out), 4, "{}", stderr(&out));
     assert!(
@@ -463,4 +472,14 @@ fn versioned_commands_run_only_in_the_main_checkout_on_its_integration_branch() 
         stderr(&out)
     );
     assert!(repo.root.join(".git/atelier/versioned/format").is_file());
+
+    // On main, in the main checkout: still passes preflight.
+    git(&repo.root, &["switch", "-q", "main"]);
+    let out = repo.atelier(&["approve", "a", "abc"]);
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("a was not started by atelier"),
+        "{}",
+        stderr(&out)
+    );
 }

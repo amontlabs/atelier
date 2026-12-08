@@ -232,12 +232,22 @@ fn approve_refuses_a_commit_that_is_not_the_tip_and_a_branch_not_in_one_worktree
         stderr(&out)
     );
 
-    // Only the main checkout may approve.
+    // Approving from the branch's own linked worktree succeeds and records its canonical path.
     git(&wt, &["switch", "-q", "feat"]);
     let out = p.repo.atelier_in(&wt, &["approve", "feat", &tip]);
-    assert_eq!(code(&out), 4);
+    assert_eq!(code(&out), 0, "{}", both(&out));
+    assert_eq!(
+        p.approval("feat").unwrap().worktree,
+        fs::canonicalize(&wt).unwrap()
+    );
+
+    // A branch checked out in the main checkout is still refused.
+    git(&wt, &["switch", "-q", "--detach"]);
+    git(p.main(), &["switch", "-q", "feat"]);
+    let out = p.run(&["approve", "feat", &tip]);
+    assert_eq!(code(&out), 4, "{}", both(&out));
     assert!(
-        stderr(&out).contains("only in the main checkout"),
+        stderr(&out).contains("checked out in the main checkout"),
         "{}",
         stderr(&out)
     );
@@ -2759,4 +2769,246 @@ fn r34b_a_local_failure_cancels_the_other_machines_sessions() {
     assert_eq!(p.main_tip(), old);
     // The session was closed: the run on box saw its input end.
     wait_for("box's run to end", || ended.exists());
+}
+
+#[test]
+fn linked_worktree_approve_merge_promote_and_clean_while_main_checkout_is_on_dirty_branch() {
+    let p = Proj::new();
+    let wt = p.start("feat", None);
+    let tip = commit(&wt, "added.txt", "from feat\n", "add added.txt");
+
+    // Switch the main checkout onto another branch with BOTH a tracked change and an untracked
+    // file at the exact path `feat` adds.
+    git(p.main(), &["switch", "-q", "-c", "wip"]);
+    fs::write(p.main().join(".gitignore"), "local edit on wip\n").unwrap();
+    fs::write(p.main().join("added.txt"), "untracked wip file\n").unwrap();
+
+    // Approve and merge from the linked worktree itself.
+    let out = p.repo.atelier_in(&wt, &["approve", "feat", &tip]);
+    assert_eq!(code(&out), 0, "approve: {}", both(&out));
+    let out = p.repo.atelier_in(&wt, &["merge", "feat"]);
+    assert_eq!(code(&out), 0, "merge: {}", both(&out));
+    assert!(stdout(&out).contains("merged feat"), "{}", stdout(&out));
+
+    // `main` moved and contains `added.txt`, while the main checkout stayed on `wip` untouched.
+    assert_eq!(
+        git(p.main(), &["show", "main:added.txt"]).trim(),
+        "from feat"
+    );
+    assert_eq!(git(p.main(), &["branch", "--show-current"]), "wip");
+    assert_eq!(
+        fs::read_to_string(p.main().join(".gitignore")).unwrap(),
+        "local edit on wip\n"
+    );
+    assert_eq!(
+        fs::read_to_string(p.main().join("added.txt")).unwrap(),
+        "untracked wip file\n"
+    );
+    p.assert_merged("feat", &tip);
+
+    // Cleaning `feat` from inside its own worktree is refused safely.
+    let out = p.repo.atelier_in(&wt, &["clean", "feat", "--yes"]);
+    assert_eq!(code(&out), 4, "{}", both(&out));
+    assert!(
+        stdout(&out).contains("is the worktree this command is running in"),
+        "{}",
+        both(&out)
+    );
+    assert!(wt.exists());
+
+    // Cleaning `feat` from another folder (the main checkout still on dirty `wip`) succeeds.
+    let out = p.run(&["clean", "feat", "--yes"]);
+    assert_eq!(code(&out), 0, "clean: {}", both(&out));
+    assert!(!wt.exists());
+    assert!(BranchRecord::read(&p.state(), "feat").unwrap().is_none());
+}
+
+#[test]
+fn adopt_approve_merge_and_clean_external_worktrees() {
+    let p = Proj::new();
+    let fork = p.main_tip();
+    let ext_wt = p.base.join("wt-external");
+    git(
+        p.main(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "ext",
+            ext_wt.to_str().unwrap(),
+        ],
+    );
+    let ext_tip = commit(&ext_wt, "ext.txt", "external work\n", "ext work");
+
+    // Advance main so merge-base is strictly behind main's current tip.
+    commit(p.main(), "other.txt", "main moved\n", "main moves");
+
+    // Adopting without naming the branch infers `ext` from cwd.
+    let out = p.repo.atelier_in(&ext_wt, &["adopt"]);
+    assert_eq!(code(&out), 0, "adopt: {}", both(&out));
+    assert!(
+        stdout(&out).contains("adopt: ext on main"),
+        "{}",
+        stdout(&out)
+    );
+    let rec = p.record("ext");
+    assert_eq!(rec.lower, "main");
+    assert!(rec.lower_is_integration);
+    assert_eq!(rec.base, fork);
+
+    // Adopting an already-tracked branch is refused.
+    let out = p.repo.atelier_in(&ext_wt, &["adopt", "ext"]);
+    assert_eq!(code(&out), 4, "{}", both(&out));
+    assert!(stderr(&out).contains("already tracked"), "{}", stderr(&out));
+
+    // Stacked external branch adopted with `--on ext`.
+    let stack_wt = p.base.join("wt-ext-stack");
+    git(
+        p.main(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "ext-stack",
+            stack_wt.to_str().unwrap(),
+            "ext",
+        ],
+    );
+    let stack_tip = commit(&stack_wt, "stack.txt", "stacked\n", "stacked");
+    let out = p.repo.atelier_in(&stack_wt, &["adopt", "--on", "ext"]);
+    assert_eq!(code(&out), 0, "adopt stacked: {}", both(&out));
+    assert_eq!(p.record("ext-stack").lower, "ext");
+    assert_eq!(p.record("ext-stack").base, ext_tip);
+
+    // Throwaway external branch adopted with `--throwaway`.
+    let scratch_wt = p.base.join("wt-scratch");
+    git(
+        p.main(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "scratch",
+            scratch_wt.to_str().unwrap(),
+        ],
+    );
+    let scratch_tip = commit(&scratch_wt, "tmp.txt", "probe\n", "probe");
+    let out = p.repo.atelier_in(&scratch_wt, &["adopt", "--throwaway"]);
+    assert_eq!(code(&out), 0, "adopt throwaway: {}", both(&out));
+    let out = p.run(&["approve", "scratch", &scratch_tip]);
+    assert_eq!(
+        code(&out),
+        4,
+        "throwaway cannot be approved: {}",
+        both(&out)
+    );
+    let out = p.run(&["clean", "scratch", "--yes"]);
+    assert_eq!(code(&out), 0, "clean throwaway: {}", both(&out));
+    assert!(!scratch_wt.exists());
+
+    // Approve, merge, and clean both adopted branches end-to-end.
+    p.approve("ext", &ext_tip);
+    p.approve("ext-stack", &stack_tip);
+    let out = p.merge(&["ext", "ext-stack"]);
+    assert_eq!(code(&out), 0, "merge adopted: {}", both(&out));
+    let out = p.run(&["clean", "--yes"]);
+    assert_eq!(code(&out), 0, "clean adopted: {}", both(&out));
+    assert!(!ext_wt.exists());
+    assert!(!stack_wt.exists());
+}
+
+#[test]
+fn merge_wait_queues_behind_active_gate_and_merge_all_sweeps_in_stack_order() {
+    let p = Proj::new();
+    let a = p.ready("a", "a.txt", "a\n");
+    let b = p.ready("b", "b.txt", "b\n");
+
+    // Hold the gate lock briefly in-process while spawning `atelier merge a --wait`, then release.
+    let state = p.state();
+    let gate_lock =
+        atelier::locks::HeldLock::acquire(&state, atelier::locks::LockKey::Gate).unwrap();
+    let mut cmd = std::process::Command::new(atelier_bin());
+    cmd.args(["merge", "a", "--wait"])
+        .current_dir(p.main())
+        .env("HOME", &p.repo.home)
+        .env_remove("ATELIER_DISPATCHED")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    drop(gate_lock);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(code(&out), 0, "merge --wait: {}", both(&out));
+    let so = stdout(&out);
+    assert!(so.contains("waiting for gate lock"), "{so}");
+    assert!(so.contains("acquired gate lock"), "{so}");
+    assert!(so.contains("merged a"), "{so}");
+    p.assert_merged("a", &a);
+
+    // Now test `merge --all` with: stacked `upper` on `lower`, `b` (already approved), a stale
+    // approval `moved`, and a rules-changing branch `rules-br`.
+    let lower_wt = p.start("lower", None);
+    let lower_tip = commit(&lower_wt, "lower.txt", "l\n", "lower");
+    let upper_wt = p.start("upper", Some("lower"));
+    let upper_tip = commit(&upper_wt, "upper.txt", "u\n", "upper");
+    p.approve("lower", &lower_tip);
+    p.approve("upper", &upper_tip);
+
+    let moved_wt = p.start("moved", None);
+    let moved_c1 = commit(&moved_wt, "m.txt", "1\n", "m1");
+    p.approve("moved", &moved_c1);
+    commit(&moved_wt, "m.txt", "2\n", "m2");
+
+    let rules_wt = p.start("rules-br", None);
+    fs::create_dir_all(rules_wt.join(".atelier/project")).unwrap();
+    fs::write(rules_wt.join(".atelier/project/binding.md"), "- note\n").unwrap();
+    let r_out = p.repo.atelier_in(&rules_wt, &["rules"]);
+    assert_eq!(code(&r_out), 0, "{}", both(&r_out));
+    git(&rules_wt, &["add", "-A"]);
+    git(&rules_wt, &["commit", "-q", "-m", "rules note"]);
+    let rules_tip = git(&rules_wt, &["rev-parse", "HEAD"]);
+    p.approve("rules-br", &rules_tip);
+
+    // First `merge --all` isolates the rules-changing branch alone and skips `moved`.
+    let out = p.run(&["merge", "--all"]);
+    assert_eq!(code(&out), 0, "merge --all #1: {}", both(&out));
+    let so = stdout(&out);
+    assert!(so.contains("skipping moved"), "{so}");
+    assert!(
+        so.contains("rules-br changes .atelier/ or rules and merges alone"),
+        "{so}"
+    );
+    assert!(so.contains("merged rules-br"), "{so}");
+    p.assert_merged("rules-br", &rules_tip);
+
+    // Second `merge --all` merges `b`, `lower`, and `upper` in valid topological order!
+    let out = p.run(&["merge", "--all"]);
+    assert_eq!(code(&out), 0, "merge --all #2: {}", both(&out));
+    let so = stdout(&out);
+    assert!(so.contains("merged b"), "{so}");
+    assert!(so.contains("merged lower"), "{so}");
+    assert!(so.contains("merged upper"), "{so}");
+    p.assert_merged("b", &b);
+    p.assert_merged("lower", &lower_tip);
+    p.assert_merged("upper", &upper_tip);
+
+    // Third `merge --all` has only stale `moved` -> refuses clearly.
+    let out = p.run(&["merge", "--all"]);
+    assert_eq!(code(&out), 4, "merge --all #3: {}", both(&out));
+    assert!(stdout(&out).contains("skipping moved"), "{}", both(&out));
+
+    // After removing the stale approval, `merge --all` exits 0 with "no approved branches".
+    let state = p.state();
+    let v = state.versioned(CURRENT_FORMAT, &[]).unwrap();
+    atelier::ledger::Approval::remove(&v, "moved").unwrap();
+    let out = p.run(&["merge", "--all"]);
+    assert_eq!(code(&out), 0, "merge --all #4: {}", both(&out));
+    assert!(
+        stdout(&out).contains("no approved branches"),
+        "{}",
+        stdout(&out)
+    );
 }

@@ -156,8 +156,29 @@ pub fn decide(
     };
     let home = home.ok_or_else(|| Failure::refused("HOME is not set"))?;
     let binary = binary_for(home, &target);
-    if !binary.is_file() {
-        return Err(not_installed(&target));
+    match std::fs::metadata(&binary) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(Failure::refused(format!(
+                "{} is not a file",
+                binary.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(not_installed(&target));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(Failure::refused(format!(
+                "cannot access {} (permission denied; running inside a sandbox?)",
+                binary.display()
+            )));
+        }
+        Err(e) => {
+            return Err(Failure::refused(format!(
+                "cannot access {}: {e}",
+                binary.display()
+            )));
+        }
     }
     if git::canonical(&binary) == git::canonical(current_exe) {
         Ok(Decision::RunHere)
@@ -212,6 +233,64 @@ mod tests {
         assert_eq!(
             install_command("0.1.0"),
             "cargo +1.100.0 install --git https://github.com/amontlabs/atelier --tag v0.1.0 --locked --root ~/.local/share/atelier/0.1.0"
+        );
+    }
+
+    #[test]
+    fn permission_denied_on_install_root_is_distinct_from_not_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root bypasses mode 0000 checks.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = binary_for(&home, "0.2.4");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".atelier")).unwrap();
+        std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        std::fs::write(repo.join(".atelier/atelier.toml"), "atelier = \"0.2.4\"\n").unwrap();
+
+        let locked = install_root(&home);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = decide(
+            &args(&["status"]),
+            &repo,
+            Some(&home),
+            Path::new("/usr/bin/atelier"),
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = res.unwrap_err();
+        assert_eq!(err.exit, crate::exit::Exit::Refused);
+        assert!(
+            err.message.contains("permission denied"),
+            "expected permission denied, got: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("is not installed"),
+            "should not claim not installed: {}",
+            err.message
+        );
+
+        // Missing version still reports not_installed.
+        std::fs::write(repo.join(".atelier/atelier.toml"), "atelier = \"9.9.9\"\n").unwrap();
+        let err = decide(
+            &args(&["status"]),
+            &repo,
+            Some(&home),
+            Path::new("/usr/bin/atelier"),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("atelier 9.9.9 is not installed"),
+            "{err}"
         );
     }
 }

@@ -267,10 +267,17 @@ fn project(ctx: &Context, pinned_here: bool) -> Vec<Section> {
         .and_then(|v| MergeLine::read_all(v).ok())
         .unwrap_or_default();
 
-    let mut out = vec![built(
-        "main",
-        main_lines(ctx, &stack, v.as_ref(), versioned_note.is_some()),
-    )];
+    let flaky_lines = flaky(&rows);
+    let mut out = vec![
+        built(
+            "blockers",
+            blockers_lines(ctx, &stack, v.as_ref(), &problems, &flaky_lines),
+        ),
+        built(
+            "main",
+            main_lines(ctx, &stack, v.as_ref(), versioned_note.is_some()),
+        ),
+    ];
     out.push(match &v {
         Some(v) => built("approvals not yet merged", approvals(root, &stack, v)),
         None => Section::new("approvals not yet merged", note()),
@@ -304,9 +311,82 @@ fn project(ctx: &Context, pinned_here: bool) -> Vec<Section> {
     let (throwaways, gone) = throwaway_and_gone(root, &stack, &records);
     out.push(Section::new("throwaway branches", throwaways));
     out.push(Section::new("records whose branch is gone", gone));
-    out.push(Section::new("flaky tests", flaky(&rows)));
+    out.push(Section::new("flaky tests", flaky_lines));
     out.push(forecast_section(ctx, &stack, &integration));
     out
+}
+
+/// Immediate things that can stop or delay a merge/promote right now.
+fn blockers_lines(
+    ctx: &Context,
+    stack: &Stack,
+    v: Option<&Versioned>,
+    record_problems: &[String],
+    flaky_lines: &[String],
+) -> Result<Vec<String>> {
+    let main_root = gate::main_root(&ctx.checkout);
+    let integration = stack.integration();
+    let mut out = Vec::new();
+    let gate_held = locks::is_held(&ctx.state, &LockKey::Gate);
+    if gate_held {
+        let detail = locks::gate_holder_detail(&ctx.state)
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default();
+        out.push(format!(
+            "gate lock held{detail}: use `atelier merge --wait` to queue"
+        ));
+    }
+    if let Some(v) = v
+        && let Ok(Some(rec)) = Promotion::read(v)
+        && !promotion_running(&ctx.state, &rec)
+    {
+        let m = short(&main_root, &rec.m);
+        match promote::facts(&main_root, &rec)? {
+            Facts::Promoted => out.push(format!(
+                "unrecorded promotion of {m} (run {}): run `atelier promote`",
+                rec.run
+            )),
+            Facts::Pending => {
+                if promote::interrupted(&main_root, &rec).unwrap_or(false) {
+                    out.push(format!(
+                        "INTERRUPTED promotion of {m} (run {}): run `atelier promote` to inspect paths, or `atelier promote --discard`",
+                        rec.run
+                    ));
+                } else {
+                    out.push(format!(
+                        "pending promotion of {m} (run {}): run `atelier promote` (or `atelier promote --discard`)",
+                        rec.run
+                    ));
+                }
+            }
+            Facts::Moved(_) => {}
+        }
+    }
+    if promote::integration_checked_out_in_main(&main_root, integration).unwrap_or(false) {
+        let changes = promote::tracked_changes(&main_root).unwrap_or_default();
+        if !changes.is_empty() {
+            out.push(format!(
+                "main checkout on {integration} has {} tracked change{}: clean it or switch branches so promotion does not wait",
+                changes.len(),
+                if changes.len() == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    if !record_problems.is_empty() {
+        out.push(format!(
+            "{} unreadable branch record{} (see `must follow`)",
+            record_problems.len(),
+            if record_problems.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if !flaky_lines.is_empty() {
+        out.push(format!(
+            "{} flaky test{} (see `flaky tests`)",
+            flaky_lines.len(),
+            if flaky_lines.len() == 1 { "" } else { "s" }
+        ));
+    }
+    Ok(out)
 }
 
 /// A line's first words: a commit's subject, cut short.

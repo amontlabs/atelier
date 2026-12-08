@@ -625,9 +625,7 @@ fn start_watcher() {
             }
         }
         LOST.store(true, Ordering::SeqCst);
-        // SAFETY: a signal to this process; during a run the handler records it, outside one
-        // its default action ends the process, with nothing started.
-        unsafe { libc::kill(libc::getpid(), libc::SIGHUP) };
+        signals::trigger_hangup();
     });
 }
 

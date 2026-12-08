@@ -186,10 +186,29 @@ pub fn waived<'w>(waivers: &'w [Waiver], platform: &str) -> Option<&'w Waiver> {
     waivers.iter().find(|w| w.platform == platform)
 }
 
+/// Options for [`run_opts`] / [`run_with_opts`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MergeOptions {
+    /// Sweep all currently approved, ready branches (in lower-before-upper order).
+    pub all: bool,
+    /// Wait for the gate lock if another `merge` or `promote` holds it.
+    pub wait: bool,
+}
+
 /// `atelier merge`.
 pub fn run(ctx: &Context, branches: &[String], waivers: &[Waiver]) -> Result<Exit> {
+    run_opts(ctx, branches, waivers, MergeOptions::default())
+}
+
+/// `atelier merge` with queueing / sweep options.
+pub fn run_opts(
+    ctx: &Context,
+    branches: &[String],
+    waivers: &[Waiver],
+    opts: MergeOptions,
+) -> Result<Exit> {
     let mut platforms = crate::gate_machines::Machines::load(&home()?)?;
-    run_with(ctx, branches, waivers, &mut platforms)
+    run_with_opts(ctx, branches, waivers, opts, &mut platforms)
 }
 
 /// `atelier merge` with the given platform runner.
@@ -199,8 +218,19 @@ pub fn run_with(
     waivers: &[Waiver],
     platforms: &mut dyn Platforms,
 ) -> Result<Exit> {
+    run_with_opts(ctx, branches, waivers, MergeOptions::default(), platforms)
+}
+
+/// `atelier merge` with the given options and platform runner.
+pub fn run_with_opts(
+    ctx: &Context,
+    branches: &[String],
+    waivers: &[Waiver],
+    opts: MergeOptions,
+    platforms: &mut dyn Platforms,
+) -> Result<Exit> {
     let started = Instant::now();
-    let root = ctx.checkout.root.clone();
+    let root = main_root(&ctx.checkout);
     let integration = ctx.settings.integration_branch.clone();
     let mut seen = BTreeSet::new();
     for b in branches {
@@ -228,7 +258,14 @@ pub fn run_with(
     }
 
     let v = ctx.state.versioned(CURRENT_FORMAT, CONVERTERS)?;
-    let lock = HeldLock::acquire(&ctx.state, LockKey::Gate)?;
+    let lock = if opts.wait {
+        match HeldLock::acquire_wait(&ctx.state, LockKey::Gate, "merge")? {
+            Some(l) => l,
+            None => return Ok(Exit::Fail),
+        }
+    } else {
+        HeldLock::acquire(&ctx.state, LockKey::Gate)?
+    };
     if let Some(rec) = Promotion::read(&v)? {
         let log_dir = ctx.state.runs_dir().join(&rec.run);
         promote::settle_found(ctx, &v, &rec, &log_dir)?;
@@ -244,7 +281,18 @@ pub fn run_with(
             crate::settings::SETTINGS_PATH
         ))
     })?;
-    let items = preconditions(ctx, &v, &stack, branches, &old_settings)?;
+    let selected: Vec<String> = if opts.all {
+        match select_approved_batch(&root, &v, &stack, &old_settings)? {
+            Some(list) => {
+                println!("merge: selected approved batch: {}", list.join(", "));
+                list
+            }
+            None => return Ok(Exit::Ok),
+        }
+    } else {
+        branches.to_vec()
+    };
+    let items = preconditions(ctx, &v, &stack, &selected, &old_settings)?;
 
     // The settings the batch produces decide the platforms and the pin from the start, so a
     // missing machine costs seconds, not a whole run. A waiver names a platform of OLD's
@@ -443,13 +491,22 @@ pub fn pin_missing_here(settings: &Settings, platform: &str, home: &Path) -> Opt
         .platforms
         .get(platform)
         .is_some_and(|ps| matches!(ps.run, PlatformRun::Named(_)));
+    if !check {
+        return None;
+    }
     let pin = &settings.atelier;
-    (check && !dispatch::binary_for(home, pin).is_file()).then(|| {
-        format!(
+    let bin = dispatch::binary_for(home, pin);
+    match fs::metadata(&bin) {
+        Ok(m) if m.is_file() => None,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Some(format!(
+            "cannot access {} (permission denied; running inside a sandbox?)",
+            bin.display()
+        )),
+        _ => Some(format!(
             "atelier {pin}, pinned by the merged commit, is not installed on this computer, so its check cannot run here: {}",
             dispatch::install_command(pin)
-        )
-    })
+        )),
+    }
 }
 
 /// How one gate over a batch ended.
@@ -508,7 +565,7 @@ pub fn gate(
     platforms: &mut dyn Platforms,
     started: Instant,
 ) -> Result<GateEnd> {
-    let root = ctx.checkout.root.clone();
+    let root = main_root(&ctx.checkout);
     let integration = ctx.settings.integration_branch.clone();
     let gate_path = gate_worktree(&ctx.checkout);
     let gate = prepare_gate(&root, &gate_path, old)?;
@@ -855,7 +912,8 @@ fn preconditions(
     branches: &[String],
     old_settings: &Settings,
 ) -> Result<Vec<Item>> {
-    let root = &ctx.checkout.root;
+    let root = main_root(&ctx.checkout);
+    let root = root.as_path();
     let mut items: Vec<Item> = Vec::new();
     for b in branches {
         if let Some(rec) = stack.record(b)? {
@@ -925,6 +983,189 @@ fn preconditions(
         )));
     }
     Ok(items)
+}
+
+/// Selects the next mergeable batch from all currently approved branches for `atelier merge --all`.
+/// Returns `Ok(None)` when no approvals exist at all (nothing to merge). Refuses (4) when
+/// approvals exist, but none is ready to merge.
+fn select_approved_batch(
+    root: &Path,
+    v: &crate::state::Versioned,
+    stack: &Stack,
+    old_settings: &Settings,
+) -> Result<Option<Vec<String>>> {
+    let (approvals, problems) = Approval::list(v);
+    if !problems.is_empty() {
+        return Err(Failure::refused(format!(
+            "unreadable approval(s):\n  {}",
+            problems.join("\n  ")
+        )));
+    }
+    if approvals.is_empty() {
+        println!("merge: no approved branches");
+        return Ok(None);
+    }
+
+    struct Cand {
+        name: String,
+        depth: usize,
+        lower: Option<String>,
+        base: String,
+        commit: String,
+        rules: bool,
+    }
+
+    let mut ready: Vec<Cand> = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
+
+    for a in approvals {
+        let b = &a.branch;
+        if let Some(rec) = stack.record(b)?
+            && let Err(e) = crate::approve::refuse_throwaway(&rec)
+        {
+            skipped.push((b.clone(), e.message));
+            continue;
+        }
+        if let Err(e) = stack
+            .started(b)
+            .and_then(|_| stack.refuse_rebase_open(b))
+            .and_then(|_| stack.require_current(b))
+        {
+            skipped.push((b.clone(), e.message));
+            continue;
+        }
+        let chain = match stack.chain(b) {
+            Ok(c) => c,
+            Err(e) => {
+                skipped.push((b.clone(), e.message));
+                continue;
+            }
+        };
+        let me = &chain[0];
+        if a.lifetime != me.record.lifetime {
+            skipped.push((
+                b.clone(),
+                "branch was started again since approval".to_owned(),
+            ));
+            continue;
+        }
+        if me.tip != a.commit {
+            skipped.push((
+                b.clone(),
+                format!(
+                    "moved since approval at {} (now {})",
+                    short(root, &a.commit),
+                    short(root, &me.tip)
+                ),
+            ));
+            continue;
+        }
+        if let Err(e) = crate::approve::require_mergeable(stack, root, b) {
+            skipped.push((b.clone(), e.message));
+            continue;
+        }
+        let rules = changes_rules(root, old_settings, &me.record.base, &a.commit)?;
+        ready.push(Cand {
+            name: b.clone(),
+            depth: chain.len(),
+            lower: chain.get(1).map(|l| l.record.name.clone()),
+            base: me.record.base.clone(),
+            commit: a.commit.clone(),
+            rules,
+        });
+    }
+
+    // Drop stacked branches whose lower branch is not also in the ready set (or whose lower's
+    // approved commit does not contain the upper's recorded base), until fixpoint.
+    loop {
+        let mut dropped = Vec::new();
+        for c in &ready {
+            if let Some(l) = &c.lower {
+                match ready.iter().find(|x| &x.name == l) {
+                    None => {
+                        dropped.push((c.name.clone(), format!("lower branch {l} is not ready")))
+                    }
+                    Some(lower) => {
+                        if !is_ancestor(root, &c.base, &lower.commit)? {
+                            dropped.push((
+                                c.name.clone(),
+                                format!(
+                                    "lower branch {l}'s approved commit {} does not contain its base {}",
+                                    short(root, &lower.commit),
+                                    short(root, &c.base)
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if dropped.is_empty() {
+            break;
+        }
+        let drop_names: BTreeSet<String> = dropped.iter().map(|(n, _)| n.clone()).collect();
+        ready.retain(|c| !drop_names.contains(&c.name));
+        skipped.extend(dropped);
+    }
+
+    for (name, why) in &skipped {
+        println!("merge: skipping {name}: {why}");
+    }
+    if ready.is_empty() {
+        return Err(Failure::refused(
+            "no approved branch is ready to merge (see skipped branches above)",
+        ));
+    }
+
+    ready.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.name.cmp(&b.name)));
+
+    // A branch changing `.atelier/` or rules must merge alone.
+    if let Some(r) = ready.iter().find(|c| c.rules && c.depth == 1) {
+        let others: Vec<&str> = ready
+            .iter()
+            .filter(|c| c.name != r.name)
+            .map(|c| c.name.as_str())
+            .collect();
+        if !others.is_empty() {
+            println!(
+                "merge: {} changes .atelier/ or rules and merges alone; remaining approved branches wait for the next merge: {}",
+                r.name,
+                others.join(", ")
+            );
+        }
+        return Ok(Some(vec![r.name.clone()]));
+    }
+    if ready.iter().any(|c| c.rules) {
+        // Every rules branch here is stacked on a non-rules lower branch: defer rules branches
+        // (and anything built on them) so the non-rules lower branches land first.
+        let mut deferred: BTreeSet<String> = ready
+            .iter()
+            .filter(|c| c.rules)
+            .map(|c| c.name.clone())
+            .collect();
+        loop {
+            let mut added = false;
+            for c in &ready {
+                if !deferred.contains(&c.name)
+                    && c.lower.as_ref().is_some_and(|l| deferred.contains(l))
+                {
+                    deferred.insert(c.name.clone());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        let deferred_list: Vec<&str> = deferred.iter().map(String::as_str).collect();
+        println!(
+            "merge: deferring rules-changing branch(es) until their lower branches land: {}",
+            deferred_list.join(", ")
+        );
+        ready.retain(|c| !deferred.contains(&c.name));
+    }
+
+    Ok(Some(ready.into_iter().map(|c| c.name).collect()))
 }
 
 /// True when the branch's own commits (from its recorded base) touch `.atelier/`, `AGENTS.md`

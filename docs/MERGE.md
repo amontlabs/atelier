@@ -6,7 +6,7 @@
 
 ## merge
 
-`atelier merge <branch>… [--waive <platform> --reason "<words>"]…`, under the gate lock. Each `--waive` takes its own `--reason`, in the same order.
+`atelier merge (<branch>… | --all) [--wait] [--waive <platform> --reason "<words>"]…`, under the gate lock. `--all` sweeps every currently approved, ready branch in lower-before-upper order (isolating any branch that changes `.atelier/` or rules). `--wait` waits for `gate.lock` if another `merge` or `promote` holds it. Each `--waive` takes its own `--reason`, in the same order.
 
 1. **Checks** (refused before anything merges):
    - A pending promotion is settled first (see promote).
@@ -54,9 +54,11 @@ Before each push atelier checks:
 |---|---|
 | a. `main` is a plain ref, checked out in the main checkout or nowhere | refused (4) |
 | b. the repository has no `push-to-checkout` hook | refused (4) |
-| c. no merge, rebase, cherry-pick, revert, bisect or `index.lock` in the main checkout; no rebase or bisect of `main` in any worktree | busy |
-| d. no tracked change in the main checkout | busy |
-| e. nothing stands where `M` adds a path, except paths `M` deletes (case-insensitively on such volumes) | busy |
+| c. when the main checkout is on `main`: no merge, rebase, cherry-pick, revert, bisect or `index.lock` in it; always: no rebase or bisect of `main` in any worktree | busy |
+| d. when the main checkout is on `main`: no tracked change in it | busy |
+| e. when the main checkout is on `main`: nothing stands where `M` adds a path, except paths `M` deletes (case-insensitively on such volumes) | busy |
+
+When the main checkout is on another branch or detached (and `main` is checked out nowhere), the push atomically fast-forwards `refs/heads/main` without touching the main checkout's index or working tree, so unrelated changes there do not block promotion.
 
 While a check is busy, `merge` retries for `promotion_wait_seconds`, then exits 7:
 
@@ -82,7 +84,7 @@ After a RED gate of several branches, in a run of kind `gate-bisect`.
 
 ## Versioned layer, format 1
 
-Under `.git/atelier/versioned/`. Only the version pinned on `main` reads or writes it, in the main checkout. A new format needs a converter.
+Under `.git/atelier/versioned/`. Only the version pinned on `main` (as read from the main checkout's committed `HEAD` settings) reads or writes it; control commands (`approve`, `merge`, `promote`, `clean`) may run from the main checkout or any linked worktree whose settings agree on that integration branch. A new format needs a converter.
 
 | Path | Content |
 |---|---|

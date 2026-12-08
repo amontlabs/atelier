@@ -295,27 +295,137 @@ fn read_record(path: &std::path::Path, key: &LockKey) -> Result<Record> {
     }
 }
 
+/// Result of one non-blocking attempt to take an exclusive lock.
+#[derive(Debug)]
+pub enum TryAcquire {
+    Acquired(HeldLock),
+    /// Another atelier process holds the flock right now.
+    Busy,
+}
+
+/// How often `acquire_wait` tries the lock again while another atelier holds it.
+const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Describes a live gate run currently holding `gate.lock`, if `runs/` has one.
+pub fn gate_holder_detail(state: &State) -> Option<String> {
+    let dir = state.runs_dir();
+    let mut ids: Vec<String> = fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| crate::runs::is_run_id(n))
+        .collect();
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    ids.truncate(30);
+    for id in ids {
+        let run_dir = dir.join(&id);
+        if run_dir.join("result").exists() {
+            continue;
+        }
+        let Ok(Some(info)) = crate::runs::RunInfo::read(&run_dir) else {
+            continue;
+        };
+        if info.lock != LockKey::Gate.id() {
+            continue;
+        }
+        let live = info.pid_start.is_some()
+            && procs::start_time(info.pid as i32).as_deref() == info.pid_start.as_deref();
+        if live {
+            return Some(format!(
+                "run {}, pid {}, {}",
+                info.id, info.pid, info.command
+            ));
+        }
+    }
+    None
+}
+
 impl HeldLock {
+    /// Tries to take the lock exclusive without waiting. Returns `Ok(TryAcquire::Busy)` only
+    /// when another atelier holds the flock; unreadable records or live survivors still refuse.
+    pub fn try_acquire(state: &State, key: LockKey) -> Result<TryAcquire> {
+        let Some(mut held) = Self::try_take(state, key, false)? else {
+            return Ok(TryAcquire::Busy);
+        };
+        held.record = read_record(&held.record_path, &held.key)?;
+        held.check_earlier_runs()?;
+        Ok(TryAcquire::Acquired(held))
+    }
+
     /// Takes the lock exclusive without waiting. Refuses (4) when another atelier holds it
     /// (shared or exclusive), and when processes of an earlier run under it are still alive
     /// (listed, never signalled).
     pub fn acquire(state: &State, key: LockKey) -> Result<HeldLock> {
-        let mut held = Self::take(state, key, false)?;
-        held.record = read_record(&held.record_path, &held.key)?;
-        held.check_earlier_runs()?;
-        Ok(held)
+        match Self::try_acquire(state, key.clone())? {
+            TryAcquire::Acquired(held) => Ok(held),
+            TryAcquire::Busy => Err(Failure::refused(format!(
+                "{} is held by another atelier command",
+                key.describe()
+            ))),
+        }
+    }
+
+    /// Takes the lock exclusive, waiting while another atelier holds it. Prints one waiting line
+    /// and wakes once free; returns `Ok(None)` if a stop signal ends the wait.
+    pub fn acquire_wait(state: &State, key: LockKey, word: &str) -> Result<Option<HeldLock>> {
+        let _signals = crate::signals::install()
+            .map_err(|e| Failure::refused(format!("cannot install signal handlers: {e}")))?;
+        let mut waited = false;
+        loop {
+            match Self::try_acquire(state, key.clone())? {
+                TryAcquire::Acquired(held) => {
+                    if waited {
+                        println!("{word}: acquired {}", key.describe());
+                    }
+                    return Ok(Some(held));
+                }
+                TryAcquire::Busy => {
+                    if !waited {
+                        let detail = if key == LockKey::Gate {
+                            gate_holder_detail(state)
+                                .map(|d| format!(" ({d})"))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        println!("{word}: waiting for {}{detail}...", key.describe());
+                        waited = true;
+                    }
+                    let until = std::time::Instant::now() + WAIT_POLL;
+                    while std::time::Instant::now() < until {
+                        if let Some(sig) = crate::signals::received() {
+                            println!(
+                                "{word}: interrupted by {} while waiting for {}; nothing moved",
+                                crate::signals::name(sig),
+                                key.describe()
+                            );
+                            return Ok(None);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
     }
 
     /// Takes a branch lock shared without waiting: other shared holders may hold it too.
     /// Refuses (4) while a command holds it exclusive. What the record lists is left to the next
     /// exclusive taker, but a record this version cannot read still refuses.
     pub fn acquire_shared(state: &State, key: LockKey) -> Result<HeldLock> {
-        let held = Self::take(state, key, true)?;
+        let held = match Self::try_take(state, key.clone(), true)? {
+            Some(h) => h,
+            None => {
+                return Err(Failure::refused(format!(
+                    "{} is held by another atelier command",
+                    key.describe()
+                )));
+            }
+        };
         read_record(&held.record_path, &held.key)?;
         Ok(held)
     }
 
-    fn take(state: &State, key: LockKey, shared: bool) -> Result<HeldLock> {
+    fn try_take(state: &State, key: LockKey, shared: bool) -> Result<Option<HeldLock>> {
         let lock_path = lock_file(state, &key, ".lock");
         let record_path = lock_file(state, &key, ".procs");
         let update_lock = {
@@ -344,17 +454,12 @@ impl HeldLock {
         };
         match taken {
             Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(Failure::refused(format!(
-                    "{} is held by another atelier command",
-                    key.describe()
-                )));
-            }
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(e)) => {
                 return Err(Failure::refused(format!("{}: {e}", lock_path.display())));
             }
         }
-        Ok(HeldLock {
+        Ok(Some(HeldLock {
             key,
             _file: file,
             record_path,
@@ -362,7 +467,7 @@ impl HeldLock {
             shared,
             update_lock,
             runs_dir: state.runs_dir(),
-        })
+        }))
     }
 
     pub fn is_shared(&self) -> bool {

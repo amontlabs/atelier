@@ -73,6 +73,31 @@ fn ignored(sig: i32) -> bool {
     }
 }
 
+/// Records a hang-up from the process itself (used by `remote-run`'s stdin watcher when the
+/// connection closes). When a run is active, records `SIGHUP` directly so it takes effect even
+/// if the process started with `SIGHUP` ignored (e.g. under `nohup` or a non-interactive shell);
+/// outside a run, terminates the process.
+pub fn trigger_hangup() {
+    let active = {
+        let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = state.as_ref()
+            && s.active > 0
+        {
+            s.received.store(libc::SIGHUP as usize, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    };
+    if !active {
+        if ignored(libc::SIGHUP) {
+            std::process::exit(128 + libc::SIGHUP);
+        }
+        // SAFETY: sending SIGHUP to this process itself outside any active run.
+        unsafe { libc::kill(libc::getpid(), libc::SIGHUP) };
+    }
+}
+
 /// The last stop signal received during a run, if any.
 pub fn received() -> Option<i32> {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());

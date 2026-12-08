@@ -64,6 +64,7 @@ pub const FILES: &[(&str, &[u8])] = &[
         "assets/tasks/scout.md",
         include_bytes!("../assets/tasks/scout.md"),
     ),
+    src_file!("src/adopt.rs", "adopt.rs"),
     src_file!("src/agents.rs", "agents.rs"),
     src_file!("src/approve.rs", "approve.rs"),
     src_file!("src/bisect.rs", "bisect.rs"),

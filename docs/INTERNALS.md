@@ -4,7 +4,7 @@ How the commands work and where they live in `src/`. Every command runs its pref
 
 ## Commands
 
-- **`start`, `follow`.** Branch records with lifetime ids; the base kept in the branch; a pending `follow` rebase settled from ancestry; the transitive "current" check; optional Mergiraf for conflicted code files.
+- **`start`, `adopt`, `follow`.** Branch records with lifetime ids; `adopt` registers an existing branch and linked worktree using `git merge-base`; the base kept in the branch; a pending `follow` rebase settled from ancestry; the transitive "current" check; optional Mergiraf for conflicted code files.
 - **`init`, `rules`, `task`, `agents`.** Generate `WORKER.md`, `ORCHESTRATOR.md`, the `AGENTS.md` block and the `@AGENTS.md` import lines; every preflight checks them byte for byte. Task templates are in `assets/tasks/`; `src/template.rs` is a small Mustache subset (`{{x}}`, `{{#x}}…{{/x}}`) where any unknown name is an error.
 - **`check [--compile-only]`**, in order:
   1. Prerequisites: Rust toolchain, nextest pin, declared tools; refusal of nextest settings that hide failures (default filters, retries, flaky passes, `on-timeout` other than `fail`, wrapper scripts); with `[prerequisites.mbx]`, mbx's version, settings and build folder. Files are read again at the end.
@@ -40,7 +40,7 @@ Each step runs in its own process group, marked with `ATELIER_RUN` and `ATELIER_
 | `locks`, `procs`, `signals`, `runs` | `flock` locks and their records; process groups and the marker scan; TERM/INT/HUP; runs and results |
 | `coalition`, `launchd` | macOS coalition scan and probe; steps as launchd jobs |
 | `tree`, `refs`, `names`, `git` | tree ids; plain refs; branch names and keys; running git |
-| `stack`, `start`, `follow` | branch record rules; the two commands |
+| `stack`, `start`, `adopt`, `follow` | branch record rules; the three commands |
 | `tmp`, `clean` | the two commands |
 | `rules`, `task`, `template` | generated rules; `init`, `task`, `agents`; the template engine |
 | `approve`, `gate`, `gate_machines`, `promote`, `bisect` | `approve`; `merge`; its platforms on machines; promotion; red-batch bisection |

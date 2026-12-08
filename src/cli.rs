@@ -68,14 +68,32 @@ pub enum Cmd {
         #[arg(long)]
         throwaway: bool,
     },
+    /// Record an existing branch and its linked worktree so atelier can follow, approve, merge and clean it.
+    Adopt {
+        /// The branch to adopt (default: the current branch of this worktree).
+        branch: Option<String>,
+        /// The branch it is built on (default: the integration branch).
+        #[arg(long, value_name = "LOWER")]
+        on: Option<String>,
+        /// Work that is never merged: approve and merge refuse it, clean deletes it when named.
+        #[arg(long)]
+        throwaway: bool,
+    },
     /// Rebase this branch's own commits onto what it is built on.
     Follow,
     /// Record that a branch's exact commit was reviewed and may be merged.
     Approve { branch: String, commit: String },
     /// Merge approved branches through the gate and move the integration branch if green.
+    #[command(group(ArgGroup::new("which").required(true).args(["branches", "all"])))]
     Merge {
-        #[arg(required = true)]
+        /// Branches to merge (in order). Omit with --all to merge every approved branch.
         branches: Vec<String>,
+        /// Merge every currently approved, ready branch (ordered lower before upper).
+        #[arg(long)]
+        all: bool,
+        /// Wait for the gate lock if another merge or promote is running.
+        #[arg(long)]
+        wait: bool,
         /// A platform the owner waived for this merge; repeat it for several, each with its
         /// own --reason, in the same order.
         #[arg(long, value_name = "PLATFORM", requires = "reason")]
@@ -89,6 +107,9 @@ pub enum Cmd {
         /// Drop the pending promotion; the approvals stay.
         #[arg(long)]
         discard: bool,
+        /// Wait for the gate lock if another merge or promote is running.
+        #[arg(long)]
+        wait: bool,
     },
     /// Run a command with a registered temp folder in ATELIER_TMP.
     Tmp {
@@ -181,6 +202,7 @@ impl Cmd {
             Cmd::Rules => "rules",
             Cmd::Check { .. } => "check",
             Cmd::Start { .. } => "start",
+            Cmd::Adopt { .. } => "adopt",
             Cmd::Follow => "follow",
             Cmd::Approve { .. } => "approve",
             Cmd::Merge { .. } => "merge",
@@ -201,7 +223,7 @@ impl Cmd {
     fn module(&self) -> &'static str {
         match self {
             Cmd::Check { .. } => "3.2",
-            Cmd::Start { .. } | Cmd::Follow => "3.3",
+            Cmd::Start { .. } | Cmd::Adopt { .. } | Cmd::Follow => "3.3",
             Cmd::Approve { .. } | Cmd::Merge { .. } | Cmd::Promote { .. } => "3.4",
             Cmd::Tmp { .. } | Cmd::Clean { .. } => "3.5",
             Cmd::Test { .. } | Cmd::Machines { .. } | Cmd::RemoteRun { .. } => "3.6",
@@ -381,6 +403,8 @@ pub fn run(cmd: Cmd, cwd: &Path) -> Result<Exit> {
         }
         Cmd::Merge {
             branches,
+            all,
+            wait,
             waive,
             reason,
         } => {
@@ -400,11 +424,19 @@ pub fn run(cmd: Cmd, cwd: &Path) -> Result<Exit> {
                     reason: reason.clone(),
                 })
                 .collect();
-            return crate::gate::run(&ctx, branches, &waivers);
+            return crate::gate::run_opts(
+                &ctx,
+                branches,
+                &waivers,
+                crate::gate::MergeOptions {
+                    all: *all,
+                    wait: *wait,
+                },
+            );
         }
-        Cmd::Promote { discard } => {
+        Cmd::Promote { discard, wait } => {
             let ctx = preflight::run(cwd, cmd.name(), cmd.needs())?;
-            return crate::promote::run(&ctx, *discard);
+            return crate::promote::run(&ctx, *discard, *wait);
         }
         Cmd::Start {
             branch,
@@ -423,6 +455,14 @@ pub fn run(cmd: Cmd, cwd: &Path) -> Result<Exit> {
                 *abandon,
                 *throwaway,
             );
+        }
+        Cmd::Adopt {
+            branch,
+            on,
+            throwaway,
+        } => {
+            let ctx = preflight::run(cwd, cmd.name(), cmd.needs())?;
+            return crate::adopt::run(&ctx, branch.as_deref(), on.as_deref(), *throwaway);
         }
         Cmd::Follow => {
             let ctx = preflight::run(cwd, cmd.name(), cmd.needs())?;
@@ -501,11 +541,17 @@ mod tests {
             "atelier check",
             "atelier check --compile-only",
             "atelier start disk/api --on main --path ../wt",
+            "atelier adopt",
+            "atelier adopt disk/api --on main --throwaway",
             "atelier follow",
             "atelier approve disk-api 3f2a9c1",
             "atelier merge disk-api disk-ui --waive linux-x86_64 --reason owner",
             "atelier merge a --waive linux-x86_64 --reason r1 --waive macos-aarch64 --reason r2",
+            "atelier merge --all",
+            "atelier merge --all --wait",
+            "atelier merge a --wait",
             "atelier promote --discard",
+            "atelier promote --wait",
             "atelier tmp --short -- sh -c true",
             "atelier clean a b --yes",
             "atelier test linux-x86_64 -- cargo nextest run -p x",
@@ -528,6 +574,7 @@ mod tests {
         for line in [
             "atelier",
             "atelier merge",
+            "atelier merge a --all",
             "atelier merge a --waive linux-x86_64",
             "atelier test",
             "atelier test linux-x86_64 --all",

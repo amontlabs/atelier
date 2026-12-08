@@ -102,9 +102,9 @@ struct Cx<'a> {
 }
 
 impl Cx<'_> {
-    /// A folder of the clone where git runs: the main checkout `clean` runs in.
+    /// A folder of the clone where git runs: the main checkout.
     fn dir(&self) -> &Path {
-        &self.ctx.checkout.root
+        &self.main
     }
 }
 
@@ -778,6 +778,11 @@ fn inspect_worktree(cx: &Cx, rec: &BranchRecord, facts: &MergeFacts) -> Check<Wt
     }
     if co.is_main_worktree() || *p == cx.main {
         return Err(format!("{shown} is the main checkout"));
+    }
+    if *p == canonical(&cx.ctx.checkout.root) {
+        return Err(format!(
+            "{shown} is the worktree this command is running in: run atelier clean from another folder"
+        ));
     }
     if *p == cx.gate {
         return Err(format!("{shown} is the gate worktree"));

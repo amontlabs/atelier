@@ -301,10 +301,45 @@ fn known_values(ctx: &Context, branch: Option<&str>) -> Result<BTreeMap<String, 
         "diff".to_owned(),
         format!("git diff {}..{branch}", record.base),
     );
+    known.insert(
+        "changed_files".to_owned(),
+        branch_changed_files(root, &record.base, branch),
+    );
+    known.insert(
+        "commits".to_owned(),
+        branch_commits(root, &record.base, branch),
+    );
     if record.lower != ctx.settings.integration_branch {
         known.insert("stacked".to_owned(), "yes".to_owned());
     }
     Ok(known)
+}
+
+fn capped_lines(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return "(none)".to_owned();
+    }
+    if lines.len() <= max {
+        return lines.join("\n");
+    }
+    let mut out: Vec<String> = lines[..max].iter().map(|s| (*s).to_owned()).collect();
+    out.push(format!("... (+{} more)", lines.len() - max));
+    out.join("\n")
+}
+
+fn branch_changed_files(root: &Path, base: &str, branch: &str) -> String {
+    match git::output(root, ["diff", "--name-only", &format!("{base}..{branch}")]) {
+        Ok(o) if o.status.success() => capped_lines(&String::from_utf8_lossy(&o.stdout), 80),
+        _ => "(unavailable)".to_owned(),
+    }
+}
+
+fn branch_commits(root: &Path, base: &str, branch: &str) -> String {
+    match git::output(root, ["log", "--oneline", &format!("{base}..{branch}")]) {
+        Ok(o) if o.status.success() => capped_lines(&String::from_utf8_lossy(&o.stdout), 40),
+        _ => "(unavailable)".to_owned(),
+    }
 }
 
 /// Random bytes in a task id, after the UTC time stamp.
@@ -312,7 +347,15 @@ pub const TASK_ID_RANDOM_BYTES: usize = 8;
 
 /// Names atelier can fill when a branch is given.
 const BRANCH_KNOWN: &[&str] = &[
-    "branch", "worktree", "base", "lower", "diff", "rules", "stacked",
+    "branch",
+    "worktree",
+    "base",
+    "lower",
+    "diff",
+    "changed_files",
+    "commits",
+    "rules",
+    "stacked",
 ];
 
 /// Renders the task for `role` into `.git/atelier/tasks/<id>.md`; returns the file's path.

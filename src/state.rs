@@ -335,13 +335,9 @@ fn create_dir(p: &Path) -> Result<()> {
     }
 }
 
-/// The settings text committed at a branch's tip, or `None` when the branch or the file does
-/// not exist. The ref must be plain.
-pub fn committed_settings(checkout: &Checkout, branch: &str) -> Result<Option<String>> {
-    let refname = names::branch_ref(branch);
-    let Some(commit) = refs::read(&checkout.root, &refname)? else {
-        return Ok(None);
-    };
+/// The settings text committed at a specific commit, or `None` when the file does not exist
+/// there.
+pub fn committed_settings_at(checkout: &Checkout, commit: &str) -> Result<Option<String>> {
     let out = git::output(
         &checkout.root,
         [
@@ -354,6 +350,16 @@ pub fn committed_settings(checkout: &Checkout, branch: &str) -> Result<Option<St
         return Ok(None);
     }
     Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
+/// The settings text committed at a branch's tip, or `None` when the branch or the file does
+/// not exist. The ref must be plain.
+pub fn committed_settings(checkout: &Checkout, branch: &str) -> Result<Option<String>> {
+    let refname = names::branch_ref(branch);
+    let Some(commit) = refs::read(&checkout.root, &refname)? else {
+        return Ok(None);
+    };
+    committed_settings_at(checkout, &commit)
 }
 
 /// The atelier version pinned in the integration branch's own tree, or `None` when that branch
@@ -387,23 +393,33 @@ impl MainBranch {
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
             .and_then(|r| r.strip_prefix("refs/heads/").map(str::to_owned));
-        let Some(head) = head else {
-            return Ok(MainBranch {
-                head: None,
-                integration: None,
-            });
+        let (source, text) = match &head {
+            Some(branch) => (branch.clone(), committed_settings(checkout, branch)?),
+            None => {
+                // Detached HEAD in the main checkout: read its committed settings without
+                // trusting any linked worktree.
+                let rev = git::output(
+                    &checkout.common_dir,
+                    ["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+                )?;
+                if !rev.status.success() {
+                    return Ok(MainBranch {
+                        head: None,
+                        integration: None,
+                    });
+                }
+                let commit = String::from_utf8_lossy(&rev.stdout).trim().to_owned();
+                ("HEAD".to_owned(), committed_settings_at(checkout, &commit)?)
+            }
         };
-        let integration = match committed_settings(checkout, &head)? {
+        let integration = match text {
             Some(text) => Some(
                 settings::read_integration_branch(&text)
-                    .map_err(|f| f.context(format!("{head}:{}", settings::SETTINGS_PATH)))?,
+                    .map_err(|f| f.context(format!("{source}:{}", settings::SETTINGS_PATH)))?,
             ),
             None => None,
         };
-        Ok(MainBranch {
-            head: Some(head),
-            integration,
-        })
+        Ok(MainBranch { head, integration })
     }
 }
 

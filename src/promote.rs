@@ -426,8 +426,42 @@ fn kind(meta: &fs::Metadata) -> &'static str {
     }
 }
 
+/// True when the main checkout currently has `integration` checked out.
+/// When false (and [`check_ab`] has verified `integration` is checked out nowhere else), a local
+/// push into `refs/heads/<integration>` only updates the ref and never touches the main checkout's
+/// index or working tree.
+pub fn integration_checked_out_in_main(main_root: &Path, integration: &str) -> Result<bool> {
+    let refname = names::branch_ref(integration);
+    let out = git::output(main_root, ["symbolic-ref", "--no-recurse", "-q", "HEAD"])?;
+    Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == refname)
+}
+
+/// Checks only whether a rebase or bisect of `integration` is open anywhere (used when the main
+/// checkout is on another branch or detached, so its own working tree is untouched by the push).
+fn check_c_refs_only(stack: &Stack, integration: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    if let Some(wt) = stack.rebase_open(integration)? {
+        out.push(format!(
+            "a rebase of {integration} is open in {}",
+            wt.display()
+        ));
+    }
+    if let Some(wt) = stack.bisect_open(integration)? {
+        out.push(format!(
+            "a bisect of {integration} is open in {}",
+            wt.display()
+        ));
+    }
+    Ok(out)
+}
+
 /// Checks c, d and e, in that order; their failures are "busy", waited for.
+/// When the main checkout is not on `rec.integration`, git only updates the ref without touching
+/// the main checkout's working tree, so only rebase/bisect checks on `rec.integration` apply.
 fn busy(root: &Path, stack: &Stack, rec: &Promotion) -> Result<Vec<String>> {
+    if !integration_checked_out_in_main(root, &rec.integration)? {
+        return check_c_refs_only(stack, &rec.integration);
+    }
     let mut out = check_c(root, stack, &rec.integration)?;
     let changes = tracked_changes(root)?;
     if !changes.is_empty() {
@@ -600,7 +634,7 @@ pub fn promote(
     mut rec: Promotion,
     caller: &Caller,
 ) -> Result<Exit> {
-    let root = ctx.checkout.root.clone();
+    let root = crate::gate::main_root(&ctx.checkout);
     let stack = Stack::new(&ctx.checkout, &ctx.state, &rec.integration);
     let _signals = signals::install()
         .map_err(|e| Failure::refused(format!("cannot install signal handlers: {e}")))?;
@@ -646,16 +680,24 @@ pub fn promote(
                 }
                 Facts::Pending => {}
             }
-            // Checks d and e passed just before the push. A push that ended with the checkout
-            // exactly as before (by content: `wrote_nothing`) is a clean refusal. Anything
-            // else, a push killed or one that changed the checkout, did not end cleanly: the
-            // record keeps `push_started` without `push_ended`, and the report below applies.
-            let refused = !pushed.signalled && wrote_nothing(&root, &rec)?;
-            if !refused && (pushed.signalled || disturbed(&root, &rec)?) {
-                return Err(interrupted_report(&root, &rec, caller)?);
+            // When the main checkout is on the integration branch, checks d and e passed just
+            // before the push. A push that ended with the checkout exactly as before (by content:
+            // `wrote_nothing`) is a clean refusal. Anything else, a push killed or one that
+            // changed the checkout, did not end cleanly: the record keeps `push_started` without
+            // `push_ended`, and the report below applies.
+            // When the main checkout is on another branch or detached, git never modifies its
+            // working tree on push; the ref update is atomic.
+            let on_integration = integration_checked_out_in_main(&root, &rec.integration)?;
+            if on_integration {
+                let refused = !pushed.signalled && wrote_nothing(&root, &rec)?;
+                if !refused && (pushed.signalled || disturbed(&root, &rec)?) {
+                    return Err(interrupted_report(&root, &rec, caller)?);
+                }
             }
-            rec.push_ended = Some(fsutil::rfc3339(fsutil::now_secs()));
-            rec.write(v)?;
+            if !pushed.signalled {
+                rec.push_ended = Some(fsutil::rfc3339(fsutil::now_secs()));
+                rec.write(v)?;
+            }
             reasons.push(git_reason(&pushed.output));
         }
         let stop = signals::received();
@@ -684,6 +726,9 @@ pub fn promote(
 pub fn interrupted(root: &Path, rec: &Promotion) -> Result<bool> {
     // No recorded group: atelier ended before releasing the push, so git never ran.
     if !rec.push_unfinished() || rec.push_pgid.is_none() {
+        return Ok(false);
+    }
+    if !integration_checked_out_in_main(root, &rec.integration)? {
         return Ok(false);
     }
     let tip = refs::read(root, &names::branch_ref(&rec.integration))?;
@@ -935,7 +980,8 @@ fn indent(text: &str) -> String {
 /// only `start`, `follow` and `clean`, which hold it exclusive, make it wait; after
 /// [`BRANCH_LOCK_WAIT`] the record is kept and the next `promote` or `merge` finishes.
 pub fn finish(ctx: &Context, v: &Versioned, rec: &Promotion) -> Result<Exit> {
-    let root = &ctx.checkout.root;
+    let root = crate::gate::main_root(&ctx.checkout);
+    let root = root.as_path();
     let stack = Stack::new(&ctx.checkout, &ctx.state, &rec.integration);
     let existing = MergeLine::read_all(v)?;
     for b in &rec.branches {
@@ -1028,7 +1074,8 @@ fn take_branch_lock(state: &crate::state::State, branch: &str) -> Result<HeldLoc
 /// three questions. `Ok(true)`: nothing is pending any more (recorded or discarded), the caller
 /// may go on; refusals (4) for a pending or interrupted promotion.
 pub fn settle_found(ctx: &Context, v: &Versioned, rec: &Promotion, log_dir: &Path) -> Result<()> {
-    let root = &ctx.checkout.root;
+    let root = crate::gate::main_root(&ctx.checkout);
+    let root = root.as_path();
     match facts(root, rec)? {
         Facts::Promoted => {
             println!(
@@ -1066,11 +1113,19 @@ pub fn settle_found(ctx: &Context, v: &Versioned, rec: &Promotion, log_dir: &Pat
     }
 }
 
-/// `atelier promote [--discard]`.
-pub fn run(ctx: &Context, discard: bool) -> Result<Exit> {
+/// `atelier promote [--discard] [--wait]`.
+pub fn run(ctx: &Context, discard: bool, wait: bool) -> Result<Exit> {
     let v = ctx.state.versioned(CURRENT_FORMAT, CONVERTERS)?;
-    let mut lock = HeldLock::acquire(&ctx.state, LockKey::Gate)?;
-    let root = &ctx.checkout.root;
+    let mut lock = if wait {
+        match HeldLock::acquire_wait(&ctx.state, LockKey::Gate, "promote")? {
+            Some(l) => l,
+            None => return Ok(Exit::Fail),
+        }
+    } else {
+        HeldLock::acquire(&ctx.state, LockKey::Gate)?
+    };
+    let root = crate::gate::main_root(&ctx.checkout);
+    let root = root.as_path();
     let Some(rec) = Promotion::read(&v)? else {
         return Err(Failure::refused("no promotion is pending"));
     };

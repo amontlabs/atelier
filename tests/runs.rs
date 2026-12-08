@@ -659,17 +659,24 @@ fn stop_signals_stop_the_group_and_write_a_result() {
         let state = State::open(&repo.checkout()).unwrap();
         let pidfile = repo.tmp.path().join("step.pid");
         // The step's own child ignores TERM, so the stop needs KILL too.
-        let mut child = probe("run")
-            .env("ATELIER_TEST_STATE", state.root())
-            .env(
-                "ATELIER_TEST_STEP",
-                format!(
-                    "trap '' TERM HUP INT; sleep 30 & echo $! > {}; wait",
-                    pidfile.display()
-                ),
-            )
-            .spawn()
-            .unwrap();
+        let mut cmd = probe("run");
+        cmd.env("ATELIER_TEST_STATE", state.root()).env(
+            "ATELIER_TEST_STEP",
+            format!(
+                "trap '' TERM HUP INT; sleep 30 & echo $! > {}; wait",
+                pidfile.display()
+            ),
+        );
+        // Reset the signal under test to default so running under `nohup` or a non-interactive
+        // shell with `SIGHUP=SIG_IGN` does not mask the test's own signal.
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::signal(sig, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
         let member = read_pid(&pidfile);
         let started = Instant::now();
         // SAFETY: the probe is this test's child.
