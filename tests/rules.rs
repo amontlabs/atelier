@@ -406,7 +406,7 @@ fn task_renders_each_template() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let (_, text) = task_file(&out);
     assert!(
-        text.starts_with("# Review of fixes: disk/api (round 1)"),
+        text.starts_with("# Review of fixes: disk/api (fix round 1)"),
         "{text}"
     );
     assert!(
@@ -418,6 +418,7 @@ fn task_renders_each_template() {
     assert!(!text.contains("Focus:"), "{text}");
     assert!(text.trim_end().ends_with("1. bad"), "{text}");
 
+    // Re-rendering or running a second reviewer on the same `since` stays in fix round 1.
     let out = repo.atelier(&[
         "task",
         "review",
@@ -430,12 +431,49 @@ fn task_renders_each_template() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let (_, text) = task_file(&out);
     assert!(
-        text.starts_with("# Review of fixes: disk/api (round 2)"),
+        text.starts_with("# Review of fixes: disk/api (fix round 1)"),
         "{text}"
     );
     assert!(text.contains("Focus: check cap"), "{text}");
 
-    // since= outside the branch is refused.
+    // Advancing to a new reviewed commit and new fix advances to fix round 2.
+    let reviewed2 = git(api_wt, &["rev-parse", "HEAD"]);
+    // Empty fix review (since == tip) is refused.
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "disk/api",
+        "--fixes",
+        &format!("since={reviewed2}"),
+        "findings=1. none",
+    ]);
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("has no commits after"),
+        "{}",
+        stderr(&out)
+    );
+
+    fs::write(api_wt.join("a.txt"), "v3\n").unwrap();
+    git(api_wt, &["add", "a.txt"]);
+    git(api_wt, &["commit", "-q", "-m", "fix finding 2"]);
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "disk/api",
+        "--fixes",
+        &format!("since={reviewed2}"),
+        "findings=2. still bad",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let (_, text) = task_file(&out);
+    assert!(
+        text.starts_with("# Review of fixes: disk/api (fix round 2)"),
+        "{text}"
+    );
+
+    // Invalid `since` cases: nonexistent commit, commit below base, non-ancestor sibling commit,
+    // and commit from before a rebase.
     let out = repo.atelier(&[
         "task",
         "review",
@@ -446,15 +484,74 @@ fn task_renders_each_template() {
     ]);
     assert_eq!(code(&out), 4, "{}", stderr(&out));
 
-    // tasks/index.tsv records rendered tasks and rounds.
+    // Sibling branch commit (valid commit, not an ancestor of disk/api).
+    fs::write(wt2.join("sib.txt"), "s\n").unwrap();
+    git(&wt2, &["add", "sib.txt"]);
+    git(&wt2, &["commit", "-q", "-m", "sibling"]);
+    let sib = git(&wt2, &["rev-parse", "HEAD"]);
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "disk/api",
+        "--fixes",
+        &format!("since={sib}"),
+        "findings=1. bad",
+    ]);
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("is not on branch"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Commit strictly below `record.base` (earlier on main before disk/api branched).
+    let before_base = git(&repo.root, &["rev-parse", "main~1"]);
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "disk/api",
+        "--fixes",
+        &format!("since={before_base}"),
+        "findings=1. bad",
+    ]);
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("is not on branch"),
+        "{}",
+        stderr(&out)
+    );
+
+    // `since` from before a rebase is refused.
+    let pre_rebase = git(api_wt, &["rev-parse", "HEAD~1"]);
+    fs::write(repo.root.join("main-adv.txt"), "m\n").unwrap();
+    repo.commit_all("advance main");
+    assert_eq!(code(&repo.atelier_in(api_wt, &["follow"])), 0);
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "disk/api",
+        "--fixes",
+        &format!("since={pre_rebase}"),
+        "findings=1. bad",
+    ]);
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("is not on branch"),
+        "{}",
+        stderr(&out)
+    );
+
+    // tasks/index.tsv records rendered tasks, `since`, and fix rounds.
     let index = read(&repo, ".git/atelier/tasks/index.tsv");
     assert!(index.contains("\treview-fixes\tdisk/api\t"), "{index}");
     assert!(
-        index.contains("\t1\n") && index.contains("\t2\n"),
+        index.contains(&format!("\t{reviewed}\t1\n"))
+            && index.contains(&format!("\t{reviewed2}\t2\n")),
         "{index}"
     );
 
     // review --stack spans from the bottom of an unmerged stack to the top branch.
+    let stack_base = git(&repo.root, &["rev-parse", "main"]);
     let st_wt1 = repo.tmp.path().join("wt-st1");
     let st_wt2 = repo.tmp.path().join("wt-st2");
     assert_eq!(
@@ -490,7 +587,7 @@ fn task_renders_each_template() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let (_, text) = task_file(&out);
     assert!(
-        text.contains(&format!("`git diff {base}..st/two`")),
+        text.contains(&format!("`git diff {stack_base}..st/two`")),
         "{text}"
     );
     assert!(text.contains("the stack st/one -> st/two"), "{text}");
@@ -498,6 +595,50 @@ fn task_renders_each_template() {
         text.contains("one.txt") && text.contains("two.txt"),
         "{text}"
     );
+
+    // --stack refuses when a lower branch advanced without the upper branch following.
+    fs::write(st_wt1.join("late.txt"), "late\n").unwrap();
+    git(&st_wt1, &["add", "late.txt"]);
+    git(&st_wt1, &["commit", "-q", "-m", "late commit on lower"]);
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "st/two",
+        "--stack",
+        "intent=whole feature",
+        "risks=seams",
+    ]);
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    assert!(stderr(&out).contains("atelier follow"), "{}", stderr(&out));
+
+    // Following restores the stack and --stack includes the new lower commit.
+    assert_eq!(code(&repo.atelier_in(&st_wt2, &["follow"])), 0);
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "st/two",
+        "--stack",
+        "intent=whole feature",
+        "risks=seams",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(task_file(&out).1.contains("late.txt"));
+
+    // --stack refuses when the bottom branch rebased onto a newer main without the upper following.
+    fs::write(repo.root.join("main-stack.txt"), "m2\n").unwrap();
+    repo.commit_all("advance main for stack");
+    assert_eq!(code(&repo.atelier_in(&st_wt1, &["follow"])), 0);
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "st/two",
+        "--stack",
+        "intent=whole feature",
+        "risks=seams",
+    ]);
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    assert!(stderr(&out).contains("atelier follow"), "{}", stderr(&out));
+
     // --stack is refused on non-review templates.
     let out = repo.atelier(&[
         "task", "build", "st/two", "--stack", "goal=g", "files=f", "done=d", "risks=r",

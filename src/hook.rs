@@ -11,7 +11,7 @@
 //! - a background task the input lists is still running (Claude Code's `background_tasks`, a
 //!   shell command or a subagent; Codex sends no such field);
 //! - the project configures Rust workspaces or `compile = true` steps and `.git/atelier/runs/`
-//!   has no passing `check-compile` or `check` run for this worktree on a clean `HEAD`.
+//!   has no passing `check-compile` or `check` run for this worktree's current tree.
 //!
 //! Both harnesses take the same block: `{"decision": "block", "reason": "…"}` on stdout, exit 0.
 //! Every other case, and any failure of the hook itself, lets the agent stop: the hook never
@@ -39,8 +39,8 @@ use crate::git::{self, Checkout};
 use crate::records::{BranchRecord, BranchState};
 use crate::runs::{Outcome, RunKind, RunResult};
 use crate::settings::Settings;
-use crate::stack::short;
 use crate::state::{STATE_DIR, State};
+use crate::tree;
 
 /// The command the project hook files run. `|| true`: a pinned atelier older than the hook
 /// fails on `hook` (clap's exit 2, which both harnesses read as a block); this way it lets the
@@ -229,8 +229,11 @@ fn needs_compile_check(checkout: &Checkout) -> bool {
 }
 
 /// True when `<state>/runs/` holds a passing `check-compile` or `check` result for this worktree
-/// on clean `head`. Scans newest run ids first so the common pass hits immediately.
-fn has_passing_compile_run(state: &State, checkout: &Checkout, head: &str) -> bool {
+/// on `current_tree`. Matching by tree id (rather than `uncommitted == false`) lets a worker in a
+/// shared worktree clear the check even while another agent has untracked files there, and avoids
+/// invalidating a passing check after a message-only `git commit --amend`. Scans newest run ids
+/// first so the common pass hits immediately.
+fn has_passing_compile_run(state: &State, checkout: &Checkout, current_tree: &str) -> bool {
     let runs_dir = state.runs_dir();
     let Ok(entries) = std::fs::read_dir(&runs_dir) else {
         return false;
@@ -246,7 +249,7 @@ fn has_passing_compile_run(state: &State, checkout: &Checkout, head: &str) -> bo
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        if !text.contains(head) {
+        if !text.contains(current_tree) {
             continue;
         }
         let Ok(res) = toml::from_str::<RunResult>(&text) else {
@@ -254,8 +257,7 @@ fn has_passing_compile_run(state: &State, checkout: &Checkout, head: &str) -> bo
         };
         if matches!(res.kind, RunKind::CheckCompile | RunKind::Check)
             && res.outcome == Outcome::Passed
-            && res.uncommitted == Some(false)
-            && res.commit.as_deref() == Some(head)
+            && res.tree.as_deref() == Some(current_tree)
             && git::canonical(&res.worktree) == wt_canon
         {
             return true;
@@ -347,16 +349,14 @@ fn find(input: &Value) -> Option<(String, State, Vec<Problem>)> {
         );
     }
     if needs_compile_check(&checkout)
-        && let Ok(Some(head)) = checkout.head_commit()
-        && !has_passing_compile_run(&state, &checkout, &head)
+        && let Ok(current_tree) = tree::tree_id(&checkout)
+        && !has_passing_compile_run(&state, &checkout, &current_tree)
     {
         add(
             "compile",
             true,
-            format!(
-                "no passing `atelier check --compile-only` run recorded for clean HEAD ({}): commit your changes and run `atelier check --compile-only`",
-                short(&checkout.root, &head)
-            ),
+            "no passing `atelier check --compile-only` run recorded for this worktree's current tree: run `atelier check --compile-only` after your last edit"
+                .to_owned(),
         );
     }
     Some((branch, state, problems))

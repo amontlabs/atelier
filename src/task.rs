@@ -270,12 +270,6 @@ fn worktree_of(root: &Path, branch: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Branch metadata gathered once for a task that names a branch.
-struct BranchInfo {
-    record: BranchRecord,
-    known: BTreeMap<String, String>,
-}
-
 /// True when `ancestor` is an ancestor of (or equal to) `descendant`.
 fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
     let out = git::output(root, ["merge-base", "--is-ancestor", ancestor, descendant])?;
@@ -317,7 +311,21 @@ fn known_values(
     })?;
     let (diff_base, diff_scope) = if stack_review {
         let stack = Stack::new(&ctx.checkout, &ctx.state, &ctx.settings.integration_branch);
+        stack.require_current(branch)?;
         let chain = stack.chain(branch)?;
+        for pair in chain.windows(2) {
+            let (upper, lower) = (&pair[0], &pair[1]);
+            if upper.record.base != lower.tip {
+                return Err(Failure::refused(format!(
+                    "{} is behind {}'s tip ({}, base {}): run `atelier follow` in {} before reviewing the stack",
+                    upper.record.name,
+                    lower.record.name,
+                    short(root, &lower.tip),
+                    short(root, &upper.record.base),
+                    upper.record.name,
+                )));
+            }
+        }
         let bottom = chain
             .last()
             .expect("chain always includes the branch")
@@ -355,27 +363,57 @@ fn known_values(
     if record.lower != ctx.settings.integration_branch {
         known.insert("stacked".to_owned(), "yes".to_owned());
     }
-    let info = BranchInfo { record, known };
-    Ok((info.known, Some(info.record)))
+    Ok((known, Some(record)))
 }
 
-/// Counts prior rendered tasks for `(template, branch, lifetime)` in `<state>/tasks/index.tsv`.
-fn count_prior_tasks(tasks_dir: &Path, template: &str, branch: &str, lifetime: &str) -> usize {
+/// Counts prior fix rounds for `(template, branch, lifetime)` in `<state>/tasks/index.tsv`.
+/// Parallel reviewers (`review` and `review-second`) or re-renders for the same `since` commit
+/// stay in the same fix round; only a new `since` commit advances the round number.
+fn fix_round_for(
+    tasks_dir: &Path,
+    template: &str,
+    branch: &str,
+    lifetime: &str,
+    since: Option<&str>,
+) -> usize {
     let Ok(text) = fs::read_to_string(tasks_dir.join("index.tsv")) else {
-        return 0;
+        return 1;
     };
-    text.lines()
-        .filter(|line| {
-            let mut cols = line.split('\t');
-            let _at = cols.next();
-            let _id = cols.next();
-            let _role = cols.next();
-            matches!(
-                (cols.next(), cols.next(), cols.next()),
-                (Some(t), Some(b), Some(l)) if t == template && b == branch && l == lifetime
-            )
-        })
-        .count()
+    let mut seen_sinces: Vec<String> = Vec::new();
+    let mut fallback_count = 0usize;
+    for line in text.lines() {
+        let mut cols = line.split('\t');
+        let _at = cols.next();
+        let _id = cols.next();
+        let _role = cols.next();
+        let (Some(t), Some(b), Some(l)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if t != template || b != branch || l != lifetime {
+            continue;
+        }
+        let col_since = cols.next().filter(|s| *s != "-");
+        match (since, col_since) {
+            (Some(cur), Some(prev)) => {
+                if let Some(pos) = seen_sinces.iter().position(|s| s == prev) {
+                    if prev == cur {
+                        return pos + 1;
+                    }
+                } else {
+                    seen_sinces.push(prev.to_owned());
+                    if prev == cur {
+                        return seen_sinces.len();
+                    }
+                }
+            }
+            _ => fallback_count += 1,
+        }
+    }
+    if since.is_some() {
+        seen_sinces.len() + 1
+    } else {
+        fallback_count + 1
+    }
 }
 
 struct TaskIndexEntry<'a> {
@@ -385,6 +423,7 @@ struct TaskIndexEntry<'a> {
     template: &'a str,
     branch: Option<&'a str>,
     lifetime: Option<&'a str>,
+    since: Option<&'a str>,
     round: Option<usize>,
 }
 
@@ -392,6 +431,7 @@ fn append_task_index(tasks_dir: &Path, entry: &TaskIndexEntry<'_>) {
     let path = tasks_dir.join("index.tsv");
     let branch_col = entry.branch.unwrap_or("-");
     let life_col = entry.lifetime.unwrap_or("-");
+    let since_col = entry.since.unwrap_or("-");
     let round_col = entry
         .round
         .map(|r| r.to_string())
@@ -399,7 +439,7 @@ fn append_task_index(tasks_dir: &Path, entry: &TaskIndexEntry<'_>) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{branch_col}\t{life_col}\t{round_col}",
+            "{}\t{}\t{}\t{}\t{branch_col}\t{life_col}\t{since_col}\t{round_col}",
             entry.at, entry.id, entry.role, entry.template
         );
     }
@@ -578,9 +618,16 @@ pub fn task(
 
     let root = &ctx.checkout.root;
     let tasks_dir = ctx.state.root().join("tasks");
+    let mut resolved_since: Option<String> = None;
     if fixes && let (Some(b), Some(rec), Some(since_arg)) = (branch, &record, given.get("since")) {
         let resolved = approve::resolve_commit(root, since_arg)?;
         let tip = approve::resolve_commit(root, &names::branch_ref(b))?;
+        if resolved == tip {
+            return Err(Failure::refused(format!(
+                "branch {b} has no commits after {since_arg} ({}): commit the fixes before starting a fix review",
+                short(root, &resolved),
+            )));
+        }
         if !is_ancestor(root, &rec.base, &resolved)? || !is_ancestor(root, &resolved, &tip)? {
             return Err(Failure::refused(format!(
                 "since {since_arg} ({}) is not on branch {b} at or after its base {} (if the branch rebased, pass its current base {} or run a fresh review)",
@@ -595,10 +642,17 @@ pub fn task(
             branch_changed_files(root, &resolved, b),
         );
         known.insert("commits".to_owned(), branch_commits(root, &resolved, b));
+        resolved_since = Some(resolved);
     }
 
     let round = if fixes && let (Some(b), Some(rec)) = (branch, &record) {
-        let r = count_prior_tasks(&tasks_dir, &tpl.name, b, &rec.lifetime) + 1;
+        let r = fix_round_for(
+            &tasks_dir,
+            &tpl.name,
+            b,
+            &rec.lifetime,
+            resolved_since.as_deref(),
+        );
         known.insert("round".to_owned(), r.to_string());
         Some(r)
     } else {
@@ -628,6 +682,7 @@ pub fn task(
             template: &tpl.name,
             branch,
             lifetime: record.as_ref().map(|r| r.lifetime.as_str()),
+            since: resolved_since.as_deref(),
             round,
         },
     );

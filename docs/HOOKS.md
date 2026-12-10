@@ -24,13 +24,13 @@ Only on `Stop`, in a worktree whose branch has an `active` record from `atelier 
 | a rebase is open | blocks | — |
 | uncommitted changes, untracked files included | blocks (once) | — |
 | a `background_tasks` entry is `running` (Claude Code only) | blocks | — |
-| compile steps configured (`workspaces` or `compile = true`), and `.git/atelier/runs/` has no passing `check-compile` or `check` run for this worktree on clean `HEAD` | blocks | — |
+| compile steps configured (`workspaces` or `compile = true`), and `.git/atelier/runs/` has no passing `check-compile` or `check` run for this worktree's current tree | blocks | — |
 
 A block prints `{"decision": "block", "reason": "…"}` and exits 0; the reason lists every blocking condition. Any error of the hook itself lets the agent stop.
 
 ## Repeats
 
-Per session, the hook counts blocks in a row for each condition, in `.git/atelier/hooks/<session id>`. The count restarts each turn. Every hook decision (`allow`, `block`, `warn`) is also appended to `.git/atelier/hook-log.tsv`.
+Per session, the hook counts blocks in a row for each condition, in `.git/atelier/hooks/<session id>`. The count restarts each turn. Every `Stop` decision in an active atelier worktree (`allow`, `block`, `warn`) is also appended to `.git/atelier/hook-log.tsv`.
 
 - For `uncommitted`, the hook nudges once and lets the next stop through (files in a shared worktree may belong to another agent). For all other fixable conditions, after 3 blocks in a row the next stop goes through (Claude Code itself stops honouring blocks after 8).
 - A merge in progress and a submodule with its own changes let the agent stop at once: the advice cannot clear them.

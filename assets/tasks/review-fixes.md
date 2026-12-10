@@ -2,7 +2,7 @@
 fields = ["since", "findings"]
 optional = ["note"]
 +++
-# Review of fixes: {{branch}}{{#round}} (round {{round}}){{/round}}
+# Review of fixes: {{branch}}{{#round}} (fix round {{round}}){{/round}}
 
 Read-only. Worktree: {{worktree}}. The change since {{since}}: `{{diff}}`.
 

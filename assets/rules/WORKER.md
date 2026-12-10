@@ -20,7 +20,7 @@ You build one item, in the worktree and branch your task names.
 {{#rust}}
 - After a fix, rerun the failing tests by name: `cargo nextest run -E 'test(=<name>)'`. Prove a flaky-test fix with `cargo nextest run --stress-count 50` on the crates you touched (`vitest --repeats 50` for frontend tests).
 {{/rust}}
-- Before your report, run `atelier check --compile-only` on the committed tree (when the project configures compile steps, the stop hook verifies the recorded run on `HEAD`).
+- Before your report, run `atelier check --compile-only` on the committed tree (when the project configures compile steps, the stop hook verifies a passing run on the current tree).
 {{#multi_platform}}
 - Another platform: when your change concerns one the project lists, run your tests there with `atelier test <platform> -- <command>`, from the folder you would use locally.
 {{/multi_platform}}
@@ -30,7 +30,7 @@ You build one item, in the worktree and branch your task names.
 - Run long commands in the foreground. Stop every background command before your report.
 
 ## Report (your final message, at most 400 words)
-The stop hook sends you back while a rebase is open, something is uncommitted, a background task runs, or (when compile steps are configured) `HEAD` has no passing `atelier check --compile-only` run. Fix what it names, then report.
+The stop hook sends you back while a rebase is open, something is uncommitted, a background task runs, or (when compile steps are configured) the worktree's current tree has no passing `atelier check --compile-only` run. Fix what it names, then report.
 1. Branch and last commit.
 2. What you built, in plain words.
 3. Tests run and results.

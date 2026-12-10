@@ -138,18 +138,21 @@ fn missing_or_stale_compile_run_blocks_stop_but_not_subagent_stop() {
         assert_eq!(p.hook(&input(f, &p.wt, None)), None, "{f}");
     }
 
-    // A compile-only run on an uncommitted tree does not satisfy the clean-HEAD check.
-    fs::write(p.wt.join("dirty.txt"), "x").unwrap();
-    let out = p.repo.atelier_in(&p.wt, &["check", "--compile-only"]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    fs::remove_file(p.wt.join("dirty.txt")).unwrap();
+    // A failing compile run does not satisfy the hook.
+    let p_fail = Proj::new();
+    enable_compile_step(&p_fail, false);
+    let out = p_fail
+        .repo
+        .atelier_in(&p_fail.wt, &["check", "--compile-only"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
     assert!(
-        p.hook(&input("claude-stop.json", &p.wt, None))
+        p_fail
+            .hook(&input("claude-stop.json", &p_fail.wt, None))
             .is_some_and(|r| r.contains("check --compile-only")),
-        "dirty run must not clear the compile block"
+        "failing compile run must still block"
     );
 
-    // Running `atelier check --compile-only` on clean HEAD satisfies Stop regardless of message text.
+    // Running `atelier check --compile-only` on the current tree satisfies Stop regardless of message text.
     let out = p.repo.atelier_in(&p.wt, &["check", "--compile-only"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     for f in STOPS {
@@ -164,7 +167,38 @@ fn missing_or_stale_compile_run_blocks_stop_but_not_subagent_stop() {
         );
     }
 
-    // A new commit invalidates the earlier passing run.
+    // Message-only amend keeps the same tree, so the passing compile run still holds.
+    git(&p.wt, &["commit", "--amend", "-q", "-m", "reworded"]);
+    assert_eq!(p.hook(&input("claude-stop.json", &p.wt, None)), None);
+
+    // A passing run from another worktree at the exact same tree does NOT satisfy this worktree.
+    let wt2 = p.repo.root.parent().unwrap().join("wt-w2");
+    let out = p
+        .repo
+        .atelier(&["start", "w2", "--on", "w", "--path", wt2.to_str().unwrap()]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        p.hook(&input("claude-stop.json", &wt2, None))
+            .is_some_and(|r| r.contains("check --compile-only")),
+        "passing run in another worktree must not clear compile block here"
+    );
+
+    // Shared worktree with another agent's untracked file: a passing compile-only run on the
+    // current tree clears `compile` even while the other agent's file stays uncommitted.
+    fs::write(p.wt.join("other-agent-notes.md"), "b\n").unwrap();
+    let out = p.repo.atelier_in(&p.wt, &["check", "--compile-only"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let reason = p
+        .hook(&input("claude-stop.json", &p.wt, None))
+        .expect("uncommitted still nudges once");
+    assert!(reason.contains("uncommitted changes"), "{reason}");
+    assert!(
+        !reason.contains("check --compile-only"),
+        "compile must be cleared on matching shared tree: {reason}"
+    );
+    fs::remove_file(p.wt.join("other-agent-notes.md")).unwrap();
+
+    // A new content commit changes the tree and invalidates the earlier passing run.
     fs::write(p.wt.join("after.txt"), "y").unwrap();
     git(&p.wt, &["add", "after.txt"]);
     git(&p.wt, &["commit", "-q", "-m", "after"]);
