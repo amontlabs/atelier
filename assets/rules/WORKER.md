@@ -5,10 +5,10 @@ You build one item, in the worktree and branch your task names.
 ## Checkout
 - Work only in your worktree. Commit as you go. Never push, never open a pull request, never touch another checkout.
 - Commit only your own files, by path, in one step: `git commit -m "…" -- <paths>`. Never `git add -A` or `git commit -a`: another agent may be working in the same worktree.
-- Amend, reorder and squash your own commits freely (those above the base `atelier follow` prints). Never rebase below them by hand. Never `git merge` into your branch.
+- Amend, reorder and squash your own commits freely (those above the base `atelier follow` prints). Never rebase below them by hand. Never `git merge` into your branch (`approve` refuses a branch with a merge commit of its own).
 - To get newer work: commit, then `atelier follow`. On a conflict it stops with the rebase open: resolve, `git add`, `git rebase --continue`, then `atelier follow` again.
 {{#rust}}
-- Use plain `cargo`. Never `+toolchain`, never `CARGO_TARGET_DIR`.
+- Use plain `cargo`. Never `+toolchain`, never `CARGO_TARGET_DIR` (the project pins the toolchain and shared target cache).
 {{/rust}}
 
 ## Decisions
@@ -20,7 +20,7 @@ You build one item, in the worktree and branch your task names.
 {{#rust}}
 - After a fix, rerun the failing tests by name: `cargo nextest run -E 'test(=<name>)'`. Prove a flaky-test fix with `cargo nextest run --stress-count 50` on the crates you touched (`vitest --repeats 50` for frontend tests).
 {{/rust}}
-- Before your report, run `atelier check --compile-only` on the committed tree. Copy its `compile:` line into your report.
+- Before your report, run `atelier check --compile-only` on the committed tree (when the project configures compile steps, the stop hook verifies the recorded run on `HEAD`).
 {{#multi_platform}}
 - Another platform: when your change concerns one the project lists, run your tests there with `atelier test <platform> -- <command>`, from the folder you would use locally.
 {{/multi_platform}}
@@ -30,10 +30,10 @@ You build one item, in the worktree and branch your task names.
 - Run long commands in the foreground. Stop every background command before your report.
 
 ## Report (your final message, at most 400 words)
-The stop hook sends you back while a rebase is open, something is uncommitted, a background task runs, or no line starts with `compile:`. Fix what it names, then report.
+The stop hook sends you back while a rebase is open, something is uncommitted, a background task runs, or (when compile steps are configured) `HEAD` has no passing `atelier check --compile-only` run. Fix what it names, then report.
 1. Branch and last commit.
 2. What you built, in plain words.
-3. Tests run and results; the `compile:` line.
+3. Tests run and results.
 4. What is not done or not verified.
 5. Decisions I made, or "none".
 6. Broken things outside your scope, for the orchestrator.

@@ -1,38 +1,34 @@
 //! `atelier hook stop`: the Stop and SubagentStop hook of Claude
 //! Code and Codex, and the project hook files that register it.
 //!
-//! The hook reads the harness's JSON on stdin and acts only when the session's folder (`cwd`) is
-//! inside a worktree on a branch atelier started (an `active` branch record), whether or not a
-//! rebase has detached `HEAD`. There it blocks the end of the turn, so the agent continues with
-//! the reason, when:
+//! The hook reads the harness's JSON on stdin and acts only on `Stop` when the session's folder
+//! (`cwd`) is inside a worktree on a branch atelier started (an `active` branch record), whether
+//! or not a rebase has detached `HEAD`. `SubagentStop` always lets the subagent stop. On `Stop`,
+//! it blocks the end of the turn, so the agent continues with the reason, when:
 //!
 //! - a rebase is in progress in that worktree;
 //! - the worktree has uncommitted changes (untracked files included);
 //! - a background task the input lists is still running (Claude Code's `background_tasks`, a
 //!   shell command or a subagent; Codex sends no such field);
-//! - the last assistant message has no line starting `compile:`.
+//! - the project configures Rust workspaces or `compile = true` steps and `.git/atelier/runs/`
+//!   has no passing `check-compile` or `check` run for this worktree on a clean `HEAD`.
 //!
-//! The message is `last_assistant_message`. When the input has none (Claude Code 2.1.322 sends
-//! none on `SubagentStop` when the subagent ended through its `SubagentHandback` tool), it is
-//! the last report in the transcript the input names (`agent_transcript_path` for a subagent,
-//! `transcript_path` otherwise): the last assistant entry's text, or its `SubagentHandback`
-//! message. When neither can be read the message is not checked.
-//!
-//! For `SubagentStop` only the message check applies: the input's folder and background tasks are
-//! the parent session's. Both harnesses take the same block: `{"decision": "block",
-//! "reason": "…"}` on stdout, exit 0. Every other case, and any failure of the hook itself, lets
-//! the agent stop: the hook never exits 2 (which both harnesses read as a block) and is a strong
-//! nudge, not a guarantee; atelier's own commands still refuse what matters.
+//! Both harnesses take the same block: `{"decision": "block", "reason": "…"}` on stdout, exit 0.
+//! Every other case, and any failure of the hook itself, lets the agent stop: the hook never
+//! exits 2 (which both harnesses read as a block) and is a strong nudge, not a guarantee;
+//! atelier's own commands still refuse what matters.
 //!
 //! The hook does not block forever. It counts, per session (`<state>/hooks/<session id>`), how
 //! many times in a row it blocked for each condition; the count starts again with each turn
-//! (`stop_hook_active` false) and for a condition that was gone. After [`MAX_BLOCKS`] blocks in
-//! a row for one condition, and at once for a condition its advice cannot clear (a merge in
-//! progress: a commit by path is refused during a merge; a submodule with changes: no commit in
-//! this worktree cleans it), it lets the agent stop, prints a warning naming the condition on
-//! stderr and records it in the session file.
+//! (`stop_hook_active` false) and for a condition that was gone. After [`max_blocks_for`] blocks
+//! in a row for one condition ([`MAX_UNCOMMITTED_BLOCKS`] for `uncommitted`, [`MAX_BLOCKS`] for
+//! the rest), and at once for a condition its advice cannot clear (a merge in progress: a commit
+//! by path is refused during a merge; a submodule with changes: no commit in this worktree cleans
+//! it), it lets the agent stop, prints a warning naming the condition on stderr and records it in
+//! the session file. Every hook decision is also appended to `<state>/hook-log.tsv`.
 
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -41,6 +37,9 @@ use serde_json::{Map, Value, json};
 use crate::fsutil;
 use crate::git::{self, Checkout};
 use crate::records::{BranchRecord, BranchState};
+use crate::runs::{Outcome, RunKind, RunResult};
+use crate::settings::Settings;
+use crate::stack::short;
 use crate::state::{STATE_DIR, State};
 
 /// The command the project hook files run. `|| true`: a pinned atelier older than the hook
@@ -53,6 +52,21 @@ const HOOK_WORDS: &str = "atelier hook stop";
 
 /// Blocks in a row for one condition before the hook lets the agent stop anyway.
 pub const MAX_BLOCKS: u32 = 3;
+
+/// Uncommitted files in a shared worktree often belong to another agent: nudge once, then let stop.
+pub const MAX_UNCOMMITTED_BLOCKS: u32 = 1;
+
+/// Maximum consecutive blocks allowed for `condition`.
+pub fn max_blocks_for(condition: &str) -> u32 {
+    if condition == "uncommitted" {
+        MAX_UNCOMMITTED_BLOCKS
+    } else {
+        MAX_BLOCKS
+    }
+}
+
+/// Append-only log of every hook decision in an atelier worktree, relative to `<state>`.
+pub const HOOK_LOG: &str = "hook-log.tsv";
 
 /// Claude Code's project settings, relative to the worktree.
 pub const CLAUDE_SETTINGS: &str = ".claude/settings.json";
@@ -206,52 +220,48 @@ fn running_tasks(input: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The message the `compile:` line is looked for in: `last_assistant_message`, else the last
-/// report in the transcript; `None` when there is neither.
-fn last_message(input: &Value, subagent: bool) -> Option<String> {
-    if let Some(m) = input.get("last_assistant_message").and_then(Value::as_str) {
-        return Some(m.to_owned());
-    }
-    let key = if subagent {
-        "agent_transcript_path"
-    } else {
-        "transcript_path"
+/// True when the project configures something `atelier check --compile-only` actually builds.
+fn needs_compile_check(checkout: &Checkout) -> bool {
+    let Ok(settings) = Settings::load(&checkout.root) else {
+        return false;
     };
-    let path = input.get(key).and_then(Value::as_str)?;
-    transcript_report(&std::fs::read_to_string(path).ok()?)
+    !settings.workspaces.is_empty() || settings.check.steps.iter().any(|s| s.compile)
 }
 
-/// The last report of a Claude Code transcript (JSON lines): the text of the last assistant
-/// entry that has text or a `SubagentHandback` call.
-pub fn transcript_report(jsonl: &str) -> Option<String> {
-    jsonl.lines().rev().find_map(|line| {
-        let v: Value = serde_json::from_str(line).ok()?;
-        let msg = v.get("message")?;
-        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
-            return None;
+/// True when `<state>/runs/` holds a passing `check-compile` or `check` result for this worktree
+/// on clean `head`. Scans newest run ids first so the common pass hits immediately.
+fn has_passing_compile_run(state: &State, checkout: &Checkout, head: &str) -> bool {
+    let runs_dir = state.runs_dir();
+    let Ok(entries) = std::fs::read_dir(&runs_dir) else {
+        return false;
+    };
+    let mut ids: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    ids.sort_unstable();
+    let wt_canon = git::canonical(&checkout.root);
+    for id in ids.into_iter().rev() {
+        let path = runs_dir.join(&id).join("result");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !text.contains(head) {
+            continue;
         }
-        let blocks = msg.get("content")?.as_array()?;
-        let mut text = Vec::new();
-        for b in blocks {
-            match b.get("type").and_then(Value::as_str) {
-                Some("text") => text.extend(b.get("text").and_then(Value::as_str)),
-                Some("tool_use")
-                    if b.get("name").and_then(Value::as_str) == Some("SubagentHandback") =>
-                {
-                    text.extend(b.pointer("/input/message").and_then(Value::as_str))
-                }
-                _ => {}
-            }
+        let Ok(res) = toml::from_str::<RunResult>(&text) else {
+            continue;
+        };
+        if matches!(res.kind, RunKind::CheckCompile | RunKind::Check)
+            && res.outcome == Outcome::Passed
+            && res.uncommitted == Some(false)
+            && res.commit.as_deref() == Some(head)
+            && git::canonical(&res.worktree) == wt_canon
+        {
+            return true;
         }
-        (!text.is_empty()).then(|| text.join("\n"))
-    })
-}
-
-/// True when some line of the message starts with `compile:` (leading blanks allowed).
-pub fn has_compile_line(message: &str) -> bool {
-    message
-        .lines()
-        .any(|l| l.trim_start().starts_with("compile:"))
+    }
+    false
 }
 
 /// One condition the hook found.
@@ -269,83 +279,84 @@ pub struct Problem {
 /// does not act here.
 fn find(input: &Value) -> Option<(String, State, Vec<Problem>)> {
     let event = input.get("hook_event_name").and_then(Value::as_str)?;
-    let subagent = match event {
-        "Stop" => false,
-        "SubagentStop" => true,
-        _ => return None,
-    };
+    if event != "Stop" {
+        return None;
+    }
     let cwd = PathBuf::from(input.get("cwd").and_then(Value::as_str)?);
     let (checkout, branch, state) = atelier_worktree(&cwd)?;
     let mut problems = Vec::new();
     let mut add = |key, fixable, text: String| problems.push(Problem { key, text, fixable });
-    if !subagent {
-        let merging = merge_open(&checkout);
-        if rebase_open(&checkout) {
-            add(
-                "rebase",
-                true,
-                "a rebase is in progress in this worktree: resolve it and `git rebase --continue` (then `atelier follow` again), or `git rebase --abort`"
-                    .to_owned(),
-            );
-        }
-        if merging {
-            add(
-                "merge",
-                false,
-                "a merge is in progress in this worktree (a commit by path is refused during a merge): conclude it with `git commit`, or `git merge --abort`"
-                    .to_owned(),
-            );
-        }
-        let all = changes(&checkout).unwrap_or_default();
-        let subs: Vec<&str> = all
-            .iter()
-            .filter(|c| c.submodule)
-            .map(|c| c.line.as_str())
-            .collect();
-        let files: Vec<&str> = all
-            .iter()
-            .filter(|c| !c.submodule)
-            .map(|c| c.line.as_str())
-            .collect();
-        // During a merge the changes are the merge's: the merge condition names them.
-        if !files.is_empty() && !merging {
-            add(
-                "uncommitted",
-                true,
-                format!(
-                    "the worktree has uncommitted changes: commit your own files by path (`git commit -m \"…\" -- <paths>`); {}",
-                    shown(&files)
-                ),
-            );
-        }
-        if !subs.is_empty() {
-            add(
-                "submodule",
-                false,
-                format!(
-                    "a submodule has changes of its own, which no commit in this worktree cleans: commit or discard them inside the submodule; {}",
-                    shown(&subs)
-                ),
-            );
-        }
-        let tasks = running_tasks(input);
-        if !tasks.is_empty() {
-            add(
-                "background",
-                true,
-                format!(
-                    "background tasks are still running: {}; wait for them or stop them",
-                    tasks.join("; ")
-                ),
-            );
-        }
+    let merging = merge_open(&checkout);
+    if rebase_open(&checkout) {
+        add(
+            "rebase",
+            true,
+            "a rebase is in progress in this worktree: resolve it and `git rebase --continue` (then `atelier follow` again), or `git rebase --abort`"
+                .to_owned(),
+        );
     }
-    if last_message(input, subagent).is_some_and(|m| !has_compile_line(&m)) {
+    if merging {
+        add(
+            "merge",
+            false,
+            "a merge is in progress in this worktree (a commit by path is refused during a merge): conclude it with `git commit`, or `git merge --abort`"
+                .to_owned(),
+        );
+    }
+    let all = changes(&checkout).unwrap_or_default();
+    let subs: Vec<&str> = all
+        .iter()
+        .filter(|c| c.submodule)
+        .map(|c| c.line.as_str())
+        .collect();
+    let files: Vec<&str> = all
+        .iter()
+        .filter(|c| !c.submodule)
+        .map(|c| c.line.as_str())
+        .collect();
+    // During a merge the changes are the merge's: the merge condition names them.
+    if !files.is_empty() && !merging {
+        add(
+            "uncommitted",
+            true,
+            format!(
+                "the worktree has uncommitted changes: commit your own files by path (`git commit -m \"…\" -- <paths>`); files that are another agent's stay as they are; say so: {}",
+                shown(&files)
+            ),
+        );
+    }
+    if !subs.is_empty() {
+        add(
+            "submodule",
+            false,
+            format!(
+                "a submodule has changes of its own, which no commit in this worktree cleans: commit or discard them inside the submodule; {}",
+                shown(&subs)
+            ),
+        );
+    }
+    let tasks = running_tasks(input);
+    if !tasks.is_empty() {
+        add(
+            "background",
+            true,
+            format!(
+                "background tasks are still running: {}; wait for them or stop them",
+                tasks.join("; ")
+            ),
+        );
+    }
+    if needs_compile_check(&checkout)
+        && let Ok(Some(head)) = checkout.head_commit()
+        && !has_passing_compile_run(&state, &checkout, &head)
+    {
         add(
             "compile",
             true,
-            "your last message has no line starting `compile:`: run `atelier check --compile-only` on the committed tree and copy its `compile:` line into your report"
-                .to_owned(),
+            format!(
+                "no passing `atelier check --compile-only` run recorded for clean HEAD ({}): commit your changes and run `atelier check --compile-only`",
+                short(&checkout.root, &head)
+            ),
         );
     }
     Some((branch, state, problems))
@@ -406,15 +417,42 @@ pub fn read_session(path: &Path) -> SessionFile {
         .unwrap_or_default()
 }
 
+fn append_hook_log(
+    state: &State,
+    at: &str,
+    session: &str,
+    branch: &str,
+    decision: &str,
+    conditions: &[&str],
+) {
+    let path = state.root().join(HOOK_LOG);
+    let safe_session: String = session
+        .chars()
+        .map(|c| {
+            if c == '\t' || c == '\n' || c == '\r' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let conds = if conditions.is_empty() {
+        "-".to_owned()
+    } else {
+        conditions.join(",")
+    };
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{at}\t{safe_session}\t{branch}\t{decision}\t{conds}");
+    }
+}
+
 /// Decides for one hook input, counting blocks in the session's file.
 pub fn decide(input: &Value) -> Decision {
     let Some((branch, state, problems)) = find(input) else {
         return Decision::default();
     };
-    let path = input
-        .get("session_id")
-        .and_then(Value::as_str)
-        .and_then(|id| session_path(&state, id));
+    let session_id = input.get("session_id").and_then(Value::as_str);
+    let path = session_id.and_then(|id| session_path(&state, id));
     let mut file = path.as_deref().map(read_session).unwrap_or_default();
     if input.get("stop_hook_active").and_then(Value::as_bool) == Some(false) {
         file.blocks.clear();
@@ -422,17 +460,23 @@ pub fn decide(input: &Value) -> Decision {
     file.blocks
         .retain(|k, _| problems.iter().any(|p| p.fixable && p.key == k));
     let count = |k: &str, f: &SessionFile| f.blocks.get(k).copied().unwrap_or(0);
-    let (blocking, through): (Vec<&Problem>, Vec<&Problem>) = problems
-        .iter()
-        .partition(|p| p.fixable && (path.is_none() || count(p.key, &file) < MAX_BLOCKS));
+    let (blocking, through): (Vec<&Problem>, Vec<&Problem>) = problems.iter().partition(|p| {
+        p.fixable && (path.is_none() || count(p.key, &file) < max_blocks_for(p.key))
+    });
+    let at = fsutil::rfc3339(fsutil::now_secs());
     let mut d = Decision::default();
     if blocking.is_empty() {
-        let at = fsutil::rfc3339(fsutil::now_secs());
         for p in &through {
             let why = if p.fixable { "repeated" } else { "unfixable" };
+            let limit = max_blocks_for(p.key);
+            let blocks_phrase = if limit == 1 {
+                "1 block".to_owned()
+            } else {
+                format!("{limit} blocks in a row")
+            };
             d.warnings.push(if p.fixable {
                 format!(
-                    "atelier: letting the agent stop in branch {branch} after {MAX_BLOCKS} blocks in a row for the same condition ({}): {}",
+                    "atelier: letting the agent stop in branch {branch} after {blocks_phrase} for the same condition ({}): {}",
                     p.key, p.text
                 )
             } else {
@@ -467,6 +511,21 @@ pub fn decide(input: &Value) -> Decision {
                 .join("\n- ")
         ));
     }
+    let (log_decision, log_conds): (&str, Vec<&str>) = if !blocking.is_empty() {
+        ("block", blocking.iter().map(|p| p.key).collect())
+    } else if !through.is_empty() {
+        ("warn", through.iter().map(|p| p.key).collect())
+    } else {
+        ("allow", Vec::new())
+    };
+    append_hook_log(
+        &state,
+        &at,
+        session_id.unwrap_or("-"),
+        &branch,
+        log_decision,
+        &log_conds,
+    );
     if let Some(path) = &path {
         let keep = !file.blocks.is_empty() || !file.warning.is_empty();
         if keep {
@@ -622,11 +681,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compile_lines_start_a_line() {
-        assert!(has_compile_line("done\ncompile: ok (3 crates)\n"));
-        assert!(has_compile_line("  compile: ok"));
-        assert!(!has_compile_line("the compile: step passed"));
-        assert!(!has_compile_line(""));
+    fn block_limits_differ_for_uncommitted() {
+        assert_eq!(max_blocks_for("uncommitted"), MAX_UNCOMMITTED_BLOCKS);
+        assert_eq!(max_blocks_for("compile"), MAX_BLOCKS);
+        assert_eq!(max_blocks_for("rebase"), MAX_BLOCKS);
     }
 
     #[test]

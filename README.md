@@ -111,7 +111,7 @@ A branch is merged only when `merged <branch> <commit>` is printed. On any probl
 | `agents` | orchestrator | Lists your roles |
 | `start <branch> [--on <lower>] [--path <worktree>] [--throwaway]` | orchestrator | Creates a branch and worktree. A throwaway is never approved or merged |
 | `adopt [<branch>] [--on <lower>] [--throwaway]` | orchestrator | Records an existing branch and its linked worktree (default: current worktree's branch) |
-| `task <role> <branch>\|- [field=value…] [--fixes]` | orchestrator | Writes a task file, prints the agent's prompt |
+| `task <role> <branch>\|- [field=value…] [--fixes \| --stack]` | orchestrator | Writes a task file, prints the agent's prompt |
 | `follow` | worker | Rebases the branch onto what it builds on |
 | `check [--compile-only]` | worker, gate | Prerequisites, format, compile, tests (no retry), your steps |
 | `test <platform>\|--all [-- <command>…]` | worker | Runs a platform's check, or one command, on a machine of it |

@@ -354,9 +354,16 @@ fn task_renders_each_template() {
     assert!(text.contains("built on disk/api, which may still change"));
     assert!(text.contains(wt2.to_str().unwrap()));
 
-    // review: the diff command from the record's base, changed files, and scope/verdict lines.
+    // review: the diff command from the record's base, changed files, severities, decisions, and Harness/Verdict lines.
     let base = git(&repo.root, &["rev-parse", "main"]);
-    let out = repo.atelier(&["task", "review", "disk/api", "intent=i", "risks=r"]);
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "disk/api",
+        "intent=i",
+        "risks=r",
+        "decisions=d1",
+    ]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let (_, text) = task_file(&out);
     assert!(
@@ -364,27 +371,138 @@ fn task_renders_each_template() {
         "{text}"
     );
     assert!(text.contains("Intent: i"));
+    assert!(text.contains("Decisions: d1"), "{text}");
     assert!(text.contains("Changed files:"), "{text}");
+    assert!(text.contains("critical ("), "{text}");
+    assert!(text.contains("Harness:"), "{text}");
     assert!(text.contains("Verdict: approve"), "{text}");
 
-    // review --fixes works with findings=, with note=, or with no extra arguments at all.
-    let out = repo.atelier(&["task", "review", "disk/api", "--fixes", "findings=1. bad"]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let (_, text) = task_file(&out);
-    assert!(text.starts_with("# Review of fixes: disk/api"));
-    assert!(text.trim_end().ends_with("1. bad"));
+    // review --fixes requires since= and findings=, computes incremental diff and round number.
+    let api_wt = std::path::Path::new(wt);
+    fs::write(api_wt.join("a.txt"), "v1\n").unwrap();
+    git(api_wt, &["add", "a.txt"]);
+    git(api_wt, &["commit", "-q", "-m", "initial"]);
+    let reviewed = git(api_wt, &["rev-parse", "HEAD"]);
+    fs::write(api_wt.join("a.txt"), "v2\n").unwrap();
+    git(api_wt, &["add", "a.txt"]);
+    git(api_wt, &["commit", "-q", "-m", "fix finding 1"]);
 
     let out = repo.atelier(&["task", "review", "disk/api", "--fixes"]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let (_, text) = task_file(&out);
-    assert!(text.starts_with("# Review of fixes: disk/api"), "{text}");
-    assert!(text.contains("Commits on this branch:"), "{text}");
-    assert!(!text.contains("Focus:"), "{text}");
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("missing field(s) for template review-fixes: since, findings"),
+        "{}",
+        stderr(&out)
+    );
 
-    let out = repo.atelier(&["task", "review", "disk/api", "--fixes", "note=check cap"]);
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "disk/api",
+        "--fixes",
+        &format!("since={reviewed}"),
+        "findings=1. bad",
+    ]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let (_, text) = task_file(&out);
+    assert!(
+        text.starts_with("# Review of fixes: disk/api (round 1)"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("`git diff {reviewed}..disk/api`")),
+        "{text}"
+    );
+    assert!(text.contains("fix finding 1"), "{text}");
+    assert!(!text.contains("initial"), "{text}");
+    assert!(!text.contains("Focus:"), "{text}");
+    assert!(text.trim_end().ends_with("1. bad"), "{text}");
+
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "disk/api",
+        "--fixes",
+        &format!("since={reviewed}"),
+        "findings=1. bad",
+        "note=check cap",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let (_, text) = task_file(&out);
+    assert!(
+        text.starts_with("# Review of fixes: disk/api (round 2)"),
+        "{text}"
+    );
     assert!(text.contains("Focus: check cap"), "{text}");
+
+    // since= outside the branch is refused.
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "disk/api",
+        "--fixes",
+        "since=deadbeef",
+        "findings=1. bad",
+    ]);
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+
+    // tasks/index.tsv records rendered tasks and rounds.
+    let index = read(&repo, ".git/atelier/tasks/index.tsv");
+    assert!(index.contains("\treview-fixes\tdisk/api\t"), "{index}");
+    assert!(
+        index.contains("\t1\n") && index.contains("\t2\n"),
+        "{index}"
+    );
+
+    // review --stack spans from the bottom of an unmerged stack to the top branch.
+    let st_wt1 = repo.tmp.path().join("wt-st1");
+    let st_wt2 = repo.tmp.path().join("wt-st2");
+    assert_eq!(
+        code(&repo.atelier(&["start", "st/one", "--path", st_wt1.to_str().unwrap()])),
+        0
+    );
+    fs::write(st_wt1.join("one.txt"), "1\n").unwrap();
+    git(&st_wt1, &["add", "one.txt"]);
+    git(&st_wt1, &["commit", "-q", "-m", "layer one"]);
+    assert_eq!(
+        code(&repo.atelier(&[
+            "start",
+            "st/two",
+            "--on",
+            "st/one",
+            "--path",
+            st_wt2.to_str().unwrap()
+        ])),
+        0
+    );
+    fs::write(st_wt2.join("two.txt"), "2\n").unwrap();
+    git(&st_wt2, &["add", "two.txt"]);
+    git(&st_wt2, &["commit", "-q", "-m", "layer two"]);
+
+    let out = repo.atelier(&[
+        "task",
+        "review",
+        "st/two",
+        "--stack",
+        "intent=whole feature",
+        "risks=seams",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let (_, text) = task_file(&out);
+    assert!(
+        text.contains(&format!("`git diff {base}..st/two`")),
+        "{text}"
+    );
+    assert!(text.contains("the stack st/one -> st/two"), "{text}");
+    assert!(
+        text.contains("one.txt") && text.contains("two.txt"),
+        "{text}"
+    );
+    // --stack is refused on non-review templates.
+    let out = repo.atelier(&[
+        "task", "build", "st/two", "--stack", "goal=g", "files=f", "done=d", "risks=r",
+    ]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
 
     // Tasks without a branch.
     let out = repo.atelier(&[

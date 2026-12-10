@@ -93,24 +93,85 @@ fn a_finished_worker_may_stop_in_both_harnesses() {
     }
 }
 
+/// Configures a `compile = true` project step that succeeds (`true`) or fails (`false`),
+/// commits the change, and leaves `w` clean.
+fn enable_compile_step(p: &Proj, ok: bool) {
+    let cmd = if ok { "true" } else { "false" };
+    let settings = p.wt.join(".atelier/atelier.toml");
+    let mut text = fs::read_to_string(&settings).unwrap();
+    text.push_str(&format!(
+        "\n[[check.steps]]\nname = \"typecheck\"\nrun = [\"{cmd}\"]\ncompile = true\n"
+    ));
+    fs::write(&settings, text).unwrap();
+    git(&p.wt, &["add", ".atelier/atelier.toml"]);
+    git(&p.wt, &["commit", "-q", "-m", "compile step"]);
+}
+
 #[test]
-fn no_compile_line_blocks() {
+fn missing_or_stale_compile_run_blocks_stop_but_not_subagent_stop() {
     let p = Proj::new();
-    for f in STOPS.iter().chain(&[
-        "claude-subagent-stop-with-message.json",
-        "codex-subagent-stop.json",
-    ]) {
-        for msg in [
+    // Without configured workspaces or `compile = true` steps, no compile run is required.
+    assert_eq!(
+        p.hook(&with(
+            input("claude-stop.json", &p.wt, None),
+            "last_assistant_message",
             Value::from("All done."),
-            Value::from("the compile: step ran"),
-        ] {
-            let reason = p
-                .hook(&with(input(f, &p.wt, None), "last_assistant_message", msg))
-                .unwrap_or_else(|| panic!("{f}: not blocked"));
-            assert!(reason.contains("compile:"), "{f}: {reason}");
-            assert!(reason.contains("branch w"), "{f}: {reason}");
-        }
+        )),
+        None
+    );
+
+    enable_compile_step(&p, true);
+    // Even if the message claims `compile: ok`, no passing run on HEAD blocks Stop.
+    for f in STOPS {
+        let reason = p
+            .hook(&input(f, &p.wt, None))
+            .unwrap_or_else(|| panic!("{f}: not blocked"));
+        assert!(reason.contains("check --compile-only"), "{f}: {reason}");
+        assert!(reason.contains("branch w"), "{f}: {reason}");
     }
+    // SubagentStop never blocks.
+    for f in [
+        "claude-subagent-stop-with-message.json",
+        "claude-subagent-stop.json",
+        "codex-subagent-stop.json",
+    ] {
+        assert_eq!(p.hook(&input(f, &p.wt, None)), None, "{f}");
+    }
+
+    // A compile-only run on an uncommitted tree does not satisfy the clean-HEAD check.
+    fs::write(p.wt.join("dirty.txt"), "x").unwrap();
+    let out = p.repo.atelier_in(&p.wt, &["check", "--compile-only"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    fs::remove_file(p.wt.join("dirty.txt")).unwrap();
+    assert!(
+        p.hook(&input("claude-stop.json", &p.wt, None))
+            .is_some_and(|r| r.contains("check --compile-only")),
+        "dirty run must not clear the compile block"
+    );
+
+    // Running `atelier check --compile-only` on clean HEAD satisfies Stop regardless of message text.
+    let out = p.repo.atelier_in(&p.wt, &["check", "--compile-only"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    for f in STOPS {
+        assert_eq!(
+            p.hook(&with(
+                input(f, &p.wt, None),
+                "last_assistant_message",
+                Value::from("All done, no compile line."),
+            )),
+            None,
+            "{f}"
+        );
+    }
+
+    // A new commit invalidates the earlier passing run.
+    fs::write(p.wt.join("after.txt"), "y").unwrap();
+    git(&p.wt, &["add", "after.txt"]);
+    git(&p.wt, &["commit", "-q", "-m", "after"]);
+    assert!(
+        p.hook(&input("claude-stop.json", &p.wt, None))
+            .is_some_and(|r| r.contains("check --compile-only"))
+    );
 }
 
 #[test]
@@ -123,7 +184,7 @@ fn uncommitted_changes_block_a_stop_but_not_a_subagent_stop() {
         assert!(reason.contains("new.txt"), "{f}: {reason}");
         assert!(!reason.contains("compile:` "), "{f}: {reason}");
     }
-    // A subagent's input carries the parent's folder: only its message is checked.
+    // A subagent's stop is never blocked, even with uncommitted files in the worktree.
     for f in [
         "claude-subagent-stop-with-message.json",
         "codex-subagent-stop.json",
@@ -210,32 +271,32 @@ fn a_running_background_task_blocks_claude_code() {
 }
 
 #[test]
-fn a_subagent_report_handed_back_is_read_from_its_transcript() {
+fn subagent_stop_is_never_blocked() {
     let p = Proj::new();
+    enable_compile_step(&p, true);
+    fs::write(p.wt.join("dirty.txt"), "x").unwrap();
     let transcript = Path::new(FIXTURES).join("claude-agent-transcript.jsonl");
-    // Recorded: no last_assistant_message; the report ("compile: ok") is in the transcript.
-    let v = input("claude-subagent-stop.json", &p.wt, Some(&transcript));
-    assert!(v.get("last_assistant_message").is_none());
-    assert_eq!(p.hook(&v), None);
-    // A handed-back report without the line blocks.
-    let other = p.repo.tmp.path().join("t.jsonl");
-    fs::write(
-        &other,
-        fs::read_to_string(&transcript)
-            .unwrap()
-            .replace("\"message\": \"compile: ok\"", "\"message\": \"done\""),
-    )
-    .unwrap();
-    let reason = p
-        .hook(&input("claude-subagent-stop.json", &p.wt, Some(&other)))
-        .unwrap();
-    assert!(reason.contains("compile:"), "{reason}");
-    // No message and no readable transcript: nothing to check, the subagent may stop.
     assert_eq!(
         p.hook(&input(
             "claude-subagent-stop.json",
             &p.wt,
-            Some(&p.repo.tmp.path().join("missing.jsonl"))
+            Some(&transcript)
+        )),
+        None
+    );
+    assert_eq!(
+        p.hook(&with(
+            input("claude-subagent-stop-with-message.json", &p.wt, None),
+            "last_assistant_message",
+            Value::from("review complete"),
+        )),
+        None
+    );
+    assert_eq!(
+        p.hook(&with(
+            input("codex-subagent-stop.json", &p.wt, None),
+            "last_assistant_message",
+            Value::from("review complete"),
         )),
         None
     );
@@ -418,42 +479,51 @@ fn session_file(p: &Proj, id: &str) -> PathBuf {
 }
 
 #[test]
-fn the_same_condition_blocks_three_times_in_a_row_then_lets_the_agent_stop() {
+fn uncommitted_blocks_once_other_conditions_three_times_and_decisions_are_logged() {
     let p = Proj::new();
     fs::write(p.wt.join("kept-recreated.txt"), "x").unwrap();
     let first = input("claude-stop.json", &p.wt, None);
     let id = first["session_id"].as_str().unwrap().to_owned();
     let again = with(first.clone(), "stop_hook_active", Value::from(true));
-    for (n, v) in [&first, &again, &again].iter().enumerate() {
-        let (reason, _) = hook_full(&p.repo, v);
-        assert!(
-            reason.is_some_and(|r| r.contains("uncommitted changes")),
-            "block {}",
-            n + 1
-        );
-    }
+
+    // Uncommitted blocks once with advice about other agents' files, then lets stop.
+    let (reason, _) = hook_full(&p.repo, &first);
+    let reason = reason.expect("first uncommitted stop blocks");
+    assert!(reason.contains("uncommitted changes"), "{reason}");
+    assert!(reason.contains("another agent's"), "{reason}");
     let (reason, err) = hook_full(&p.repo, &again);
-    assert_eq!(reason, None, "the fourth stop goes through");
-    assert!(err.contains("after 3 blocks in a row"), "{err}");
+    assert_eq!(reason, None, "the second stop goes through for uncommitted");
+    assert!(err.contains("after 1 block"), "{err}");
     assert!(err.contains("uncommitted"), "{err}");
     let file = fs::read_to_string(session_file(&p, &id)).unwrap();
     assert!(file.contains("condition = \"uncommitted\""), "{file}");
     assert!(file.contains("why = \"repeated\""), "{file}");
-    // The count starts again: the next turn blocks again.
+
+    // The count starts again on a new turn.
     let (reason, _) = hook_full(&p.repo, &first);
     assert!(reason.is_some());
-    // A condition that is gone stops its count; another condition counts on its own.
+
+    // Other fixable conditions (compile) still block 3 times in a row.
     fs::remove_file(p.wt.join("kept-recreated.txt")).unwrap();
-    let lazy = with(again.clone(), "last_assistant_message", Value::from("done"));
+    enable_compile_step(&p, true);
     for _ in 0..3 {
-        let (reason, _) = hook_full(&p.repo, &lazy);
-        assert!(reason.is_some_and(|r| r.contains("compile:")));
+        let (reason, _) = hook_full(&p.repo, &again);
+        assert!(reason.is_some_and(|r| r.contains("check --compile-only")));
     }
-    let (reason, err) = hook_full(&p.repo, &lazy);
+    let (reason, err) = hook_full(&p.repo, &again);
     assert_eq!(reason, None);
+    assert!(err.contains("after 3 blocks in a row"), "{err}");
     assert!(err.contains("(compile)"), "{err}");
+
+    // Every hook decision (including blocks that later cleared) is recorded in hook-log.tsv.
+    let log = fs::read_to_string(p.repo.root.join(".git/atelier/hook-log.tsv")).unwrap();
+    assert!(log.contains("\tblock\tuncommitted\n"), "{log}");
+    assert!(log.contains("\twarn\tuncommitted\n"), "{log}");
+    assert!(log.contains("\tblock\tcompile\n"), "{log}");
+    assert!(log.contains("\twarn\tcompile\n"), "{log}");
+
     // An input with no session id blocks every time, as it cannot be counted.
-    let mut anon = lazy.clone();
+    let mut anon = again.clone();
     anon.as_object_mut().unwrap().remove("session_id");
     for _ in 0..5 {
         assert!(hook_full(&p.repo, &anon).0.is_some());

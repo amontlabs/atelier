@@ -147,8 +147,11 @@ pub enum Cmd {
         /// `field=value` or `field=@file`.
         fields: Vec<String>,
         /// Use the review-fixes template.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "stack")]
         fixes: bool,
+        /// Review this branch together with every unmerged lower branch it stacks on.
+        #[arg(long, conflicts_with = "fixes")]
+        stack: bool,
     },
     /// Print the roles from ~/.config/atelier/agents.toml.
     Agents,
@@ -382,9 +385,19 @@ pub fn run(cmd: Cmd, cwd: &Path) -> Result<Exit> {
             branch,
             fields,
             fixes,
+            stack,
         } => {
             let context = preflight::run(cwd, cmd.name(), cmd.needs())?;
-            let path = task::task(&context, &home()?, cwd, role, branch, fields, *fixes)?;
+            let path = task::task(
+                &context,
+                &home()?,
+                cwd,
+                role,
+                branch,
+                fields,
+                *fixes,
+                *stack,
+            )?;
             println!("{}", task::prompt_line(&path));
             return Ok(Exit::Ok);
         }
@@ -556,7 +569,8 @@ mod tests {
             "atelier clean a b --yes",
             "atelier test linux-x86_64 -- cargo nextest run -p x",
             "atelier test --all",
-            "atelier task review disk-api --fixes x=1 y=@f",
+            "atelier task review disk-api --fixes since=abc findings=@f",
+            "atelier task review disk-api --stack intent=i risks=r",
             "atelier task judge -",
             "atelier agents",
             "atelier status",
@@ -580,6 +594,7 @@ mod tests {
             "atelier test linux-x86_64 --all",
             "atelier tmp",
             "atelier approve a",
+            "atelier task review a --fixes --stack",
             "atelier nope",
         ] {
             let args: Vec<&str> = line.split(' ').collect();

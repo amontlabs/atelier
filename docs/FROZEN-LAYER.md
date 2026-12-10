@@ -23,6 +23,8 @@
 | `runs/<run id>/coalitions` | macOS: the run's step jobs |
 | `probes/coalition-<uid>.toml` | macOS: where the coalition probe passed |
 | `hooks/<session id>` | the stop hook's counts for one harness session |
+| `hook-log.tsv` | append-only log of stop-hook decisions (`at`, `session`, `branch`, `decision`, `conditions`) |
+| `tasks/index.tsv` | append-only log of rendered tasks (`at`, `id`, `role`, `template`, `branch`, `lifetime`, `round`) |
 | `branches/<key>.toml` | one record per branch |
 | `tmp/<lifetime id>/<entry id>.toml` | one registered temp folder |
 | `versioned/` | the versioned layer; its format number in `versioned/format` ([MERGE.md](MERGE.md#versioned-layer-format-1)) |
@@ -55,7 +57,7 @@ Each macOS step runs as a launchd job with its own resource coalition, which eve
 `hooks/<session id>` (TOML), for a `session_id` of ASCII letters, digits, `-`, `_`, `.` (at most 128 bytes, not starting with `.`); removed when empty.
 
 - `blocks`: table, condition → blocks in a row in the current turn.
-- `warning`: array, newest first, at most 20, of stops let through with a condition left: `at` (RFC 3339 UTC), `branch`, `condition` (`rebase`, `merge`, `uncommitted`, `submodule`, `background`, `compile`, or later), `why` (`repeated` after 3 blocks, or `unfixable`), `detail`.
+- `warning`: array, newest first, at most 20, of stops let through with a condition left: `at` (RFC 3339 UTC), `branch`, `condition` (`rebase`, `merge`, `uncommitted`, `submodule`, `background`, `compile`, or later), `why` (`repeated` after the condition's block limit — 1 for `uncommitted`, 3 for the rest — or `unfixable`), `detail`.
 
 ## Lock records
 

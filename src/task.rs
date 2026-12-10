@@ -1,12 +1,14 @@
 //! `atelier init`, `atelier task` and `atelier agents`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::agents::{self, AgentsFile, KNOWN_ROLES};
+use crate::approve;
 use crate::exit::{Failure, IoContext, Result};
 use crate::fsutil;
 use crate::git::{self, Checkout};
@@ -16,6 +18,7 @@ use crate::preflight::Context;
 use crate::records::BranchRecord;
 use crate::rules;
 use crate::settings::{SETTINGS_PATH, Settings};
+use crate::stack::{Stack, short};
 use crate::template::{self, Template};
 
 /// Roles the generated rules name; `atelier agents` refuses an agents file that lacks one.
@@ -267,8 +270,31 @@ fn worktree_of(root: &Path, branch: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// The values atelier fills itself.
-fn known_values(ctx: &Context, branch: Option<&str>) -> Result<BTreeMap<String, String>> {
+/// Branch metadata gathered once for a task that names a branch.
+struct BranchInfo {
+    record: BranchRecord,
+    known: BTreeMap<String, String>,
+}
+
+/// True when `ancestor` is an ancestor of (or equal to) `descendant`.
+fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let out = git::output(root, ["merge-base", "--is-ancestor", ancestor, descendant])?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Failure::refused(format!(
+            "git merge-base --is-ancestor {ancestor} {descendant} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+    }
+}
+
+/// The values atelier fills itself, plus the branch record when a branch was given.
+fn known_values(
+    ctx: &Context,
+    branch: Option<&str>,
+    stack_review: bool,
+) -> Result<(BTreeMap<String, String>, Option<BranchRecord>)> {
     let root = &ctx.checkout.root;
     let mut known = BTreeMap::new();
     let Some(branch) = branch else {
@@ -276,7 +302,7 @@ fn known_values(ctx: &Context, branch: Option<&str>) -> Result<BTreeMap<String, 
             "rules".to_owned(),
             root.join(rules::RULES_DIR).display().to_string(),
         );
-        return Ok(known);
+        return Ok((known, None));
     };
     names::validate_branch(root, branch)?;
     let record = BranchRecord::read(&ctx.state, branch)?.ok_or_else(|| {
@@ -289,30 +315,94 @@ fn known_values(ctx: &Context, branch: Option<&str>) -> Result<BTreeMap<String, 
             "branch {branch} is not checked out in any worktree: start it with atelier start --path"
         ))
     })?;
+    let (diff_base, diff_scope) = if stack_review {
+        let stack = Stack::new(&ctx.checkout, &ctx.state, &ctx.settings.integration_branch);
+        let chain = stack.chain(branch)?;
+        let bottom = chain
+            .last()
+            .expect("chain always includes the branch")
+            .record
+            .base
+            .clone();
+        let names: Vec<&str> = chain.iter().rev().map(|l| l.record.name.as_str()).collect();
+        let scope = if names.len() > 1 {
+            format!("the stack {}", names.join(" -> "))
+        } else {
+            "this branch's own commits".to_owned()
+        };
+        (bottom, scope)
+    } else {
+        (record.base.clone(), "this branch's own commits".to_owned())
+    };
     known.insert("branch".to_owned(), branch.to_owned());
     known.insert(
         "rules".to_owned(),
         worktree.join(rules::RULES_DIR).display().to_string(),
     );
     known.insert("worktree".to_owned(), worktree.display().to_string());
-    known.insert("base".to_owned(), record.base.clone());
+    known.insert("base".to_owned(), diff_base.clone());
     known.insert("lower".to_owned(), record.lower.clone());
-    known.insert(
-        "diff".to_owned(),
-        format!("git diff {}..{branch}", record.base),
-    );
+    known.insert("diff_scope".to_owned(), diff_scope);
+    known.insert("diff".to_owned(), format!("git diff {diff_base}..{branch}"));
     known.insert(
         "changed_files".to_owned(),
-        branch_changed_files(root, &record.base, branch),
+        branch_changed_files(root, &diff_base, branch),
     );
     known.insert(
         "commits".to_owned(),
-        branch_commits(root, &record.base, branch),
+        branch_commits(root, &diff_base, branch),
     );
     if record.lower != ctx.settings.integration_branch {
         known.insert("stacked".to_owned(), "yes".to_owned());
     }
-    Ok(known)
+    let info = BranchInfo { record, known };
+    Ok((info.known, Some(info.record)))
+}
+
+/// Counts prior rendered tasks for `(template, branch, lifetime)` in `<state>/tasks/index.tsv`.
+fn count_prior_tasks(tasks_dir: &Path, template: &str, branch: &str, lifetime: &str) -> usize {
+    let Ok(text) = fs::read_to_string(tasks_dir.join("index.tsv")) else {
+        return 0;
+    };
+    text.lines()
+        .filter(|line| {
+            let mut cols = line.split('\t');
+            let _at = cols.next();
+            let _id = cols.next();
+            let _role = cols.next();
+            matches!(
+                (cols.next(), cols.next(), cols.next()),
+                (Some(t), Some(b), Some(l)) if t == template && b == branch && l == lifetime
+            )
+        })
+        .count()
+}
+
+struct TaskIndexEntry<'a> {
+    at: &'a str,
+    id: &'a str,
+    role: &'a str,
+    template: &'a str,
+    branch: Option<&'a str>,
+    lifetime: Option<&'a str>,
+    round: Option<usize>,
+}
+
+fn append_task_index(tasks_dir: &Path, entry: &TaskIndexEntry<'_>) {
+    let path = tasks_dir.join("index.tsv");
+    let branch_col = entry.branch.unwrap_or("-");
+    let life_col = entry.lifetime.unwrap_or("-");
+    let round_col = entry
+        .round
+        .map(|r| r.to_string())
+        .unwrap_or_else(|| "-".to_owned());
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(
+            f,
+            "{}\t{}\t{}\t{}\t{branch_col}\t{life_col}\t{round_col}",
+            entry.at, entry.id, entry.role, entry.template
+        );
+    }
 }
 
 fn capped_lines(text: &str, max: usize) -> String {
@@ -351,14 +441,17 @@ const BRANCH_KNOWN: &[&str] = &[
     "worktree",
     "base",
     "lower",
+    "diff_scope",
     "diff",
     "changed_files",
     "commits",
     "rules",
     "stacked",
+    "round",
 ];
 
 /// Renders the task for `role` into `.git/atelier/tasks/<id>.md`; returns the file's path.
+#[allow(clippy::too_many_arguments)]
 pub fn task(
     ctx: &Context,
     home: &Path,
@@ -367,7 +460,13 @@ pub fn task(
     branch: &str,
     args: &[String],
     fixes: bool,
+    stack: bool,
 ) -> Result<PathBuf> {
+    if fixes && stack {
+        return Err(Failure::usage(
+            "--fixes and --stack cannot be used together",
+        ));
+    }
     let agents = load_agents(home)?;
     let role_entry = agents.roles.get(role).ok_or_else(|| {
         Failure::usage(format!(
@@ -381,11 +480,19 @@ pub fn task(
     } else {
         role_entry.template.clone()
     };
+    if stack && template_name != "review" {
+        return Err(Failure::usage(format!(
+            "--stack is only for review tasks (role {role} uses template {template_name})"
+        )));
+    }
     let given = parse_args(cwd, args)?;
     let tpl = load_template(&ctx.checkout.root, &template_name)?;
 
     let branch = (branch != "-").then_some(branch);
-    let known = known_values(ctx, branch)?;
+    if stack && branch.is_none() {
+        return Err(Failure::usage("--stack needs a branch"));
+    }
+    let (mut known, record) = known_values(ctx, branch, stack)?;
 
     let declared: BTreeSet<&str> = tpl
         .header
@@ -451,8 +558,8 @@ pub fn task(
             continue;
         }
         if BRANCH_KNOWN.contains(&used.as_str()) {
-            // `stacked` is simply unset for an item built on the integration branch.
-            if used != "stacked" || branch.is_none() {
+            // `stacked` and `round` are optional branch flags.
+            if (used != "stacked" && used != "round") || branch.is_none() {
                 problems.push(format!(
                     "template {} uses {{{{{used}}}}}, which needs a branch (this task has none: `-`)",
                     tpl.name
@@ -469,19 +576,61 @@ pub fn task(
         return Err(Failure::usage(problems.join("\n")));
     }
 
+    let root = &ctx.checkout.root;
+    let tasks_dir = ctx.state.root().join("tasks");
+    if fixes && let (Some(b), Some(rec), Some(since_arg)) = (branch, &record, given.get("since")) {
+        let resolved = approve::resolve_commit(root, since_arg)?;
+        let tip = approve::resolve_commit(root, &names::branch_ref(b))?;
+        if !is_ancestor(root, &rec.base, &resolved)? || !is_ancestor(root, &resolved, &tip)? {
+            return Err(Failure::refused(format!(
+                "since {since_arg} ({}) is not on branch {b} at or after its base {} (if the branch rebased, pass its current base {} or run a fresh review)",
+                short(root, &resolved),
+                short(root, &rec.base),
+                short(root, &rec.base),
+            )));
+        }
+        known.insert("diff".to_owned(), format!("git diff {resolved}..{b}"));
+        known.insert(
+            "changed_files".to_owned(),
+            branch_changed_files(root, &resolved, b),
+        );
+        known.insert("commits".to_owned(), branch_commits(root, &resolved, b));
+    }
+
+    let round = if fixes && let (Some(b), Some(rec)) = (branch, &record) {
+        let r = count_prior_tasks(&tasks_dir, &tpl.name, b, &rec.lifetime) + 1;
+        known.insert("round".to_owned(), r.to_string());
+        Some(r)
+    } else {
+        None
+    };
+
     let mut values = known;
     values.extend(given);
     let text = tpl.body.render(&values);
 
-    let tasks = ctx.state.root().join("tasks");
-    fs::create_dir_all(&tasks).ctx(tasks.display())?;
-    let (y, mo, d, h, mi, s) = fsutil::utc_parts(fsutil::now_secs());
+    fs::create_dir_all(&tasks_dir).ctx(tasks_dir.display())?;
+    let now = fsutil::now_secs();
+    let (y, mo, d, h, mi, s) = fsutil::utc_parts(now);
     let id = format!(
         "{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z-{}",
         fsutil::random_hex(TASK_ID_RANDOM_BYTES)?
     );
-    let path = tasks.join(format!("{id}.md"));
+    let path = tasks_dir.join(format!("{id}.md"));
     fsutil::write_atomic_new(&path, text.as_bytes()).ctx(path.display())?;
+    let at = fsutil::rfc3339(now);
+    append_task_index(
+        &tasks_dir,
+        &TaskIndexEntry {
+            at: &at,
+            id: &id,
+            role,
+            template: &tpl.name,
+            branch,
+            lifetime: record.as_ref().map(|r| r.lifetime.as_str()),
+            round,
+        },
+    );
     Ok(path)
 }
 

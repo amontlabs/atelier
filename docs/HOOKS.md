@@ -17,24 +17,22 @@ atelier never rewrites an existing hook file. A missing file is created. A file 
 
 ## What it checks
 
-Only in a worktree whose branch has an `active` record from `atelier start`. Anywhere else the agent may stop.
+Only on `Stop`, in a worktree whose branch has an `active` record from `atelier start`. Anywhere else, and on `SubagentStop`, the agent may stop.
 
 | Condition | `Stop` | `SubagentStop` |
 |---|---|---|
 | a rebase is open | blocks | — |
-| uncommitted changes, untracked files included | blocks | — |
+| uncommitted changes, untracked files included | blocks (once) | — |
 | a `background_tasks` entry is `running` (Claude Code only) | blocks | — |
-| no line of the last message starts with `compile:` | blocks | blocks |
-
-The message is `last_assistant_message`, else the last report in the transcript (`agent_transcript_path` for a subagent, `transcript_path` otherwise). If neither can be read, it is not checked.
+| compile steps configured (`workspaces` or `compile = true`), and `.git/atelier/runs/` has no passing `check-compile` or `check` run for this worktree on clean `HEAD` | blocks | — |
 
 A block prints `{"decision": "block", "reason": "…"}` and exits 0; the reason lists every blocking condition. Any error of the hook itself lets the agent stop.
 
 ## Repeats
 
-Per session, the hook counts blocks in a row for each condition, in `.git/atelier/hooks/<session id>`. The count restarts each turn.
+Per session, the hook counts blocks in a row for each condition, in `.git/atelier/hooks/<session id>`. The count restarts each turn. Every hook decision (`allow`, `block`, `warn`) is also appended to `.git/atelier/hook-log.tsv`.
 
-- After 3 blocks in a row for one condition, the next stop goes through (Claude Code itself stops honouring blocks after 8).
+- For `uncommitted`, the hook nudges once and lets the next stop through (files in a shared worktree may belong to another agent). For all other fixable conditions, after 3 blocks in a row the next stop goes through (Claude Code itself stops honouring blocks after 8).
 - A merge in progress and a submodule with its own changes let the agent stop at once: the advice cannot clear them.
 - A stop let through with a condition left is warned on stderr and recorded for `status`.
 
