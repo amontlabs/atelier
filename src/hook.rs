@@ -229,10 +229,9 @@ fn needs_compile_check(checkout: &Checkout) -> bool {
 }
 
 /// True when `<state>/runs/` holds a passing `check-compile` or `check` result for this worktree
-/// on `current_tree`. Matching by tree id (rather than `uncommitted == false`) lets a worker in a
-/// shared worktree clear the check even while another agent has untracked files there, and avoids
-/// invalidating a passing check after a message-only `git commit --amend`. Scans newest run ids
-/// first so the common pass hits immediately.
+/// on `current_tree`. Matching by tree id lets a worker in a shared worktree clear the check even
+/// while another agent has untracked files there, and avoids invalidating a passing check after a
+/// message-only `git commit --amend`. Scans newest run ids first so the common pass hits immediately.
 fn has_passing_compile_run(state: &State, checkout: &Checkout, current_tree: &str) -> bool {
     let runs_dir = state.runs_dir();
     let Ok(entries) = std::fs::read_dir(&runs_dir) else {
